@@ -1312,7 +1312,8 @@ export function registerMonetCoreTools(
         .describe(
           'Concept id of an existing live rule whose reach to change (memory_overview rules:true lists them). ' +
           'Needs species "rule" and `circle`: "*" or the rule\'s home circle. Only the binding\'s circle changes, ' +
-          'and the binding is recorded as declared; every other field is refused.',
+          'and the binding is recorded as declared, so a correction rule widened and narrowed back stays declared ' +
+          'and leaves only by withdrawal; every other field is refused.',
         ),
       stage: z
         .string()
@@ -1796,7 +1797,7 @@ export function registerMonetCoreTools(
               ...(circle !== undefined ? { circle: scope(circle) } : {}),
               total: entries.length,
               stages,
-              ...(omitted > 0 ? { rulesOmitted: omitted } : {}),
+              ...(omitted > 0 ? { rulesOmitted: omitted, rulesOmittedHint: "Narrow with `circle` or `stage` to see the rest." } : {}),
             };
           };
           const fit = fitObjectArray(envelope, entries, RESULT_MAX_CHARS - RESULT_TRUNCATE_NOTE.length);

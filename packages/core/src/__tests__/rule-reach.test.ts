@@ -102,6 +102,24 @@ describe("memory_overview rules:true", () => {
       await cleanup();
     }
   });
+
+  it("when the list is cut to fit, says how to see the rest", async () => {
+    const c = core(dbPath(), "gamma", gammaLocation);
+    const many = Array.from({ length: 600 }, (_, i) => ({
+      stage: `stage ${i % 7}`, id: `rule-${i}`, title: `A rule title long enough to take some room, number ${i}`,
+      circle: "alpha", binding: "alpha", severity: "advisory", origin: "declaration",
+    }));
+    (c as unknown as { listLiveRules: () => typeof many }).listLiveRules = () => many;
+    const { call, cleanup } = await pair(c);
+    try {
+      const cut = await call("memory_overview", { rules: true });
+      expect(cut.body.total).toBe(600);
+      expect(cut.body.rulesOmitted).toBeGreaterThan(0);
+      expect(cut.body.rulesOmittedHint).toMatch(/`circle`.*`stage`/);
+    } finally {
+      await cleanup();
+    }
+  });
 });
 
 describe("memory_declare id: reach by id from any session", () => {
