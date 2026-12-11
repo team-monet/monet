@@ -455,7 +455,7 @@ function refusal(payload: Record<string, unknown>): CallToolResult {
 const UNASSIGNED_INSTRUCTION =
   "This location belongs to no project, so writes are refused (reads work). Ask the user whether it belongs to " +
   "an existing project (`candidates` are likely ones) or is a new one, then call memory_circle_manage with " +
-  "action 'join' or 'create' and `circle`. The location is remembered; it is not asked again.";
+  "action 'join' or 'create' and `circle`. The location is remembered until its member is removed.";
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**

@@ -263,6 +263,31 @@ describe("resolveSessionCircle", () => {
       expect(resolveSessionCircle(other).circle).toBe("hq");
     });
 
+    it("under an explicit parent, a child with legacy memory of its own keeps its circle; one without joins the parent", () => {
+      const { parent, child, bare } = plantTree();
+      const first = resolveSessionCircle(parent);
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.joinCircle("hq", { create: false });
+      engine.close();
+      expect(resolveSessionCircle(child).circle).toBe(coreDeriveCircle(child));
+      expect(resolveSessionCircle(join(child, "src")).circle).toBe(coreDeriveCircle(child));
+      expect(resolveSessionCircle(bare).circle).toBe("hq");
+    });
+
+    it("under an explicit parent, a child whose own member was removed falls to the parent, not its legacy circle", () => {
+      const { parent, child } = plantTree();
+      expect(resolveSessionCircle(child).circle).toBe(coreDeriveCircle(child));
+      const first = resolveSessionCircle(parent);
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.joinCircle("hq", { create: false });
+      engine.removeCircleMember(child);
+      engine.close();
+      expect(resolveSessionCircle(child).circle).toBe("hq");
+      const check = new Database(join(storage, "monet.db"));
+      expect(check.prepare(`SELECT COUNT(*) AS n FROM folder_circle_map WHERE folder_path = ?`).get(child)).toEqual({ n: 0 });
+      check.close();
+    });
+
     it("removing then joining again makes the join stick", () => {
       const { parent, bare } = plantTree();
       const first = resolveSessionCircle(parent);

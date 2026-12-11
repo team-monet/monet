@@ -86,16 +86,19 @@ export function deriveCircle(projectDir: string): string | null {
  *   1. `MONET_CIRCLE` env override (explicit force; mirrors the engine's mcp-cli escape hatch).
  *   2. The repo's `origin` remote is a member. Stable across machines, paths, subfolders and
  *      worktrees, since all of them share the remote.
- *   3. The nearest registered folder that matches (longest path). A folder the user created or
- *      joined claims the project dir and everything beneath it — what lets a non-git parent folder
- *      holding several repos be one project; a folder step 4 recorded matches only itself.
+ *   3. A folder member recorded for this exact folder (the project dir or its git top level),
+ *      whether the user added it or step 4 recorded it.
  *   4. BACKWARD COMPATIBILITY / ANTI-ORPHAN: the name the previous derivation would have produced
  *      (the folder-hash slug or the remote-derived name, each followed through `circle_aliases`)
  *      already holds memory → use it, and record this location as a member so the mapping is
  *      explicit from then on. Skipped for a remote-less `/` or home directory: those are where
  *      sessions land by accident, and their legacy circles collected unrelated projects. Skipped
- *      too where the user removed this location's member: removal must stick.
- *   5. Otherwise the session is UNASSIGNED (null). Nothing is minted: the engine serves reads,
+ *      too where the user removed this location's member: removal must stick. This runs before
+ *      step 5, so a location with memory of its own keeps it under an explicit parent folder.
+ *   5. The nearest explicit parent folder (longest prefix): a folder the user created or joined
+ *      claims everything beneath it that has no circle of its own — what lets a non-git parent
+ *      folder holding several repos be one project. A folder step 4 recorded claims nothing beneath.
+ *   6. Otherwise the session is UNASSIGNED (null). Nothing is minted: the engine serves reads,
  *      refuses writes, and offers `candidates` so the agent can ask the user which project this is.
  *
  * Step 4 is the only write here (a member row), and the one a side-effect-free caller would have to
@@ -153,11 +156,16 @@ export function resolveSessionCircle(projectDir: string): SessionCircle {
       if (mapped) return { circle: mapped, location };
     }
 
-    // 3. Folder member: an explicit one by longest prefix, a recorded one only at its own folder.
-    const byFolder = nearestFolderMember(readFolders(raw), dir, home, location.folder);
-    if (byFolder) return { circle: byFolder.circle, location };
+    // 3. A folder member recorded for this exact folder, explicit or not.
+    const folders = readFolders(raw);
+    const exact = folders
+      .filter((row) => row.folder_path === dir || row.folder_path === location.folder)
+      .sort((a, b) => b.folder_path.length - a.folder_path.length)[0];
+    if (exact) return { circle: exact.circle, location };
 
-    // 4. A legacy name that already holds memory: keep it, and make the membership explicit.
+    // 4. This location's own legacy name that already holds memory: keep it, and make the
+    // membership explicit. It runs before an explicit parent folder claims the location, so an
+    // existing project's memory is never pulled under a parent silently.
     const removed = remote ? wasRemoved(raw, "remote", remote) : wasRemoved(raw, "folder", location.folder);
     if (!removed && (remote || !isBroadFolder(location.folder, home))) {
       const legacyNames = remote ? [deriveFolderCircle(projectDir), defaultNameFromRemote(remoteUrl)] : [deriveFolderCircle(projectDir)];
@@ -170,7 +178,11 @@ export function resolveSessionCircle(projectDir: string): SessionCircle {
       }
     }
 
-    // 5. Unassigned.
+    // 5. An explicit parent folder, longest prefix: a location with no memory of its own joins it.
+    const byFolder = nearestFolderMember(folders, dir, home, location.folder);
+    if (byFolder) return { circle: byFolder.circle, location };
+
+    // 6. Unassigned.
     return { circle: null, location: { ...location, candidates: findCandidates(raw, location, dir, home) } };
   } catch (err) {
     // Never block startup, and never write: unassigned serves reads and refuses writes.
