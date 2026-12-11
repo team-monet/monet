@@ -168,6 +168,7 @@ export type {
   GateStageRef,
   GateCoverage,
   GateCoverageOptions,
+  LiveRuleEntry,
   LiveStageIndexResult,
   RuleBindingOrigin,
   RuleBindingRow,

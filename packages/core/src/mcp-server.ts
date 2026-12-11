@@ -1288,7 +1288,7 @@ export function registerMonetCoreTools(
 
   server.tool(
     "memory_declare",
-    'Declare a user-authorized rule, stage, principle, or preference, or withdraw a declared rule. Never call on agent initiative. This is the only tool that may create blocking rules, replace a rule binding, or end a declaration. A stage is a named moment; rules bind content to stages. Principles and preferences enter the always-on skeleton without stage or severity; mechanical concerns return as non-blocking `advisories`. Skeleton changes include `instruction` only when a registered standing surface became stale. A permissive standing grant is a rule, not another species. `withdraw` retires a declared rule so no stage delivers it; a rule whose deny is still live must be declared advisory first, and one carrying an open question is refused until the question is answered. memory_restore brings a withdrawn rule back.',
+    'Declare a user-authorized rule, stage, principle, or preference, or withdraw a declared rule. Never call on agent initiative. This is the only tool that may create blocking rules, replace a rule binding, or end a declaration. A stage is a named moment; rules bind content to stages. Principles and preferences enter the always-on skeleton without stage or severity; mechanical concerns return as non-blocking `advisories`. Skeleton changes include `instruction` only when a registered standing surface became stale. A permissive standing grant is a rule, not another species. `withdraw` retires a declared rule so no stage delivers it; a rule whose deny is still live must be declared advisory first, and one carrying an open question is refused until the question is answered. memory_restore brings a withdrawn rule back. `id` with species "rule" changes only where an existing rule delivers, from any session: circle "*" for every circle, or its home circle to narrow it back.',
     {
       species: z
         .enum(["rule", "stage", "principle", "preference"])
@@ -1305,6 +1305,14 @@ export function registerMonetCoreTools(
           "Concept id of a declared rule to withdraw. Mutually exclusive with `species`. `circle` is " +
           "read and must name the rule's home circle — omitting it means the session circle, and a " +
           "rule homed elsewhere reads as not found; every other field is ignored.",
+        ),
+      id: z
+        .string()
+        .optional()
+        .describe(
+          'Concept id of an existing live rule whose reach to change (memory_overview rules:true lists them). ' +
+          'Needs species "rule" and `circle`: "*" or the rule\'s home circle. Only the binding\'s circle changes, ' +
+          'and the binding is recorded as declared; every other field is refused.',
         ),
       stage: z
         .string()
@@ -1339,8 +1347,10 @@ export function registerMonetCoreTools(
         ),
       sourceRefs: z.array(z.string()).optional(),
     },
-    async ({ species, withdraw, stage, content, exitsEvidence, severity, scope: ruleScope, modelTag, reason, declaredBy, circle, sourceRefs }) => {
-      const refused = projectGuard(circle);
+    async ({ species, withdraw, id, stage, content, exitsEvidence, severity, scope: ruleScope, modelTag, reason, declaredBy, circle, sourceRefs }) => {
+      // A reach change by id never mints a circle and never homes anything at the session's circle:
+      // the rule keeps its own home, so the session's project does not enter into it.
+      const refused = id !== undefined ? null : projectGuard(circle);
       if (refused !== null) return refused;
       // RAW, UNDISTORTED — memory_declare-scoped (review fix — Codex round 2, item 1). declare()
       // itself must be able to tell "the caller said nothing about circle" (`undefined` — preserves
@@ -1368,6 +1378,42 @@ export function registerMonetCoreTools(
       const homeCircle = circle === undefined || circle === BREADTH_CIRCLE ? scope() : scope(circle);
       const capturedBlock = capturePrewarmSnapshot(homeCircle);
       try {
+        // REACH BY ID: the one way to widen a rule homed in another project, since `circle: "*"` on an
+        // ordinary declaration homes the rule at the SESSION's circle and so declares a second rule.
+        if (id !== undefined) {
+          if (withdraw !== undefined) return err("provide either `id` or `withdraw`, not both");
+          if (species !== "rule") return err('`id` changes a rule\'s reach: pass species "rule"');
+          if (circle === undefined) return err('`id` needs `circle`: "*" for every circle, or the rule\'s home circle');
+          const extra = Object.entries({ stage, content, exitsEvidence, severity, scope: ruleScope, modelTag, reason, sourceRefs })
+            .filter(([, value]) => value !== undefined)
+            .map(([name]) => name);
+          if (extra.length > 0) {
+            return err(
+              `\`id\` changes only where the rule delivers; ${extra.join(", ")} cannot ride along. ` +
+              "Restate the rule in its home circle to change anything else.",
+            );
+          }
+          const r = core.setRuleReach(id, circle, declaredBy);
+          const narrowed = r.changed && r.previousCircle === BREADTH_CIRCLE;
+          return mutOk(
+            {
+              circle: r.home,
+              action: !r.changed ? "unchanged" : r.binding.circle === BREADTH_CIRCLE ? "widened" : "narrowed",
+              conceptId: r.conceptId,
+              binding: { circle: r.binding.circle, severity: r.binding.severity, origin: r.binding.origin },
+              ...(r.changed ? { previousCircle: r.previousCircle } : {}),
+              ...(r.changed && r.previousOrigin !== r.binding.origin ? { previousOrigin: r.previousOrigin } : {}),
+              ...(narrowed ? { narrowedFromBreadth: true as const } : {}),
+              guidance: !r.changed
+                ? "Nothing changed: the rule already delivers there."
+                : narrowed
+                  ? `BREADTH NARROWED: this rule was global (every circle) and now delivers only in '${r.home}' — every other circle stops receiving it. Tell the user plainly. Declare it again with this id and circle="*" to restore it.`
+                  : "The rule now delivers in every circle.",
+            },
+            "memory_declare",
+            capturedBlock,
+          );
+        }
         // THE WITHDRAWAL VERB (#118), AND IT IS A DIFFERENT ACT FROM EVERY OTHER FIELD HERE — which
         // is why `species` and `withdraw` are exclusive rather than a fifth species. A species says
         // WHAT to declare and reads `stage`, `content`, `severity`, `scope`, `circle`; a withdrawal
@@ -1711,17 +1757,51 @@ export function registerMonetCoreTools(
 
   server.tool(
     "memory_overview",
-    "Read-only curation workbench for one circle: compact counts, livingModel cards, bounded queues for possibleDuplicates, extractionCandidates, openContradictions and gate exceptions, plus the ratified skeleton. A skeleton member's `homeCircle` names the circle it is homed in and appears only when that is not the circle you asked from; its absence means the member is homed here, and memory_ratify only accepts a candidate homed in the circle you pass. Opt into dirty or stale worklists; truncation fields report omissions. It never returns bodies: memory_fetch an id, use memory_resolve for contradictions or pair flags, and memory_detach with destConceptId to consolidate a duplicate. Pass entity to list one hub's memories.",
+    "Read-only curation workbench for one circle: compact counts, livingModel cards, bounded queues for possibleDuplicates, extractionCandidates, openContradictions and gate exceptions, plus the ratified skeleton. A skeleton member's `homeCircle` names the circle it is homed in and appears only when that is not the circle you asked from; its absence means the member is homed here, and memory_ratify only accepts a candidate homed in the circle you pass. Opt into dirty or stale worklists; truncation fields report omissions. It never returns bodies: memory_fetch an id, use memory_resolve for contradictions or pair flags, and memory_detach with destConceptId to consolidate a duplicate. Pass entity to list one hub's memories. Pass rules:true instead for every live rule in every circle, grouped by stage (id, title, home `circle`, `binding` \"*\" or \"local\", severity, origin); `circle` then keeps rules homed there plus global ones, `stage` one stage.",
     {
       circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional(),
       entity: z.string().optional(),
       conceptLimit: z.number().int().min(0).optional().describe("Living-model card limit; default 5."),
       includeDirty: z.boolean().optional().describe("Include the bounded pending-synthesis worklist."),
       includeStale: z.boolean().optional().describe("Include the bounded re-confirmation worklist."),
+      rules: z.boolean().optional().describe("List live rules across all circles instead of the workbench."),
+      stage: z.string().max(STAGE_NAME_MAX_CHARS).optional().describe("With rules:true, one stage's rules (name or id)."),
     },
-    async ({ circle, entity, conceptLimit, includeDirty, includeStale }) => {
+    async ({ circle, entity, conceptLimit, includeDirty, includeStale, rules, stage }) => {
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
+        if (stage !== undefined && rules !== true) return err("`stage` filters the rule list: pass rules:true with it");
+        if (rules === true) {
+          // THE ONE VIEW ACROSS CIRCLES, for deciding a rule's reach: a rule bound to one project that
+          // says nothing local is a widening candidate, and same-stage rules in different scopes that
+          // say the same thing are duplicates. Pointers only; memory_fetch an id for its words.
+          const entries = core.listLiveRules({ ...(circle !== undefined ? { circle } : {}), ...(stage !== undefined ? { stage } : {}) })
+            .map((rule) => ({
+              stage: rule.stage,
+              id: rule.id,
+              title: rule.title,
+              circle: rule.circle,
+              binding: rule.binding === BREADTH_CIRCLE ? BREADTH_CIRCLE : rule.binding === rule.circle ? "local" : rule.binding,
+              severity: rule.severity,
+              origin: rule.origin,
+            }));
+          const envelope = (fitted: typeof entries, omitted: number): Record<string, unknown> => {
+            const stages: Array<{ stage: string; rules: Array<Omit<(typeof entries)[number], "stage">> }> = [];
+            for (const { stage: name, ...rule } of fitted) {
+              const last = stages[stages.length - 1];
+              if (last !== undefined && last.stage === name) last.rules.push(rule);
+              else stages.push({ stage: name, rules: [rule] });
+            }
+            return {
+              ...(circle !== undefined ? { circle: scope(circle) } : {}),
+              total: entries.length,
+              stages,
+              ...(omitted > 0 ? { rulesOmitted: omitted } : {}),
+            };
+          };
+          const fit = fitObjectArray(envelope, entries, RESULT_MAX_CHARS - RESULT_TRUNCATE_NOTE.length);
+          return readOk(envelope(fit.fitted, fit.omitted), "memory_overview", capturedBlock);
+        }
         if (entity) return readOk({ circle: scope(circle), entity, concepts: core.conceptsForEntity(entity, scope(circle)) }, "memory_overview", capturedBlock);
         const ov = core.overview(scope(circle), {
           conceptLimit,
