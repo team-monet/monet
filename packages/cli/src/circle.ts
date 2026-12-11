@@ -26,36 +26,38 @@ import { canonicalRemoteKey, defaultNameFromRemote, getOriginRemote } from "./re
 export { canonicalRemoteKey, defaultNameFromRemote };
 
 /**
- * remote → circle resolution, layered on top of the engine's folder-hash deriveCircle.
+ * Session → circle resolution by project membership, with the engine's folder-hash deriveCircle
+ * kept only as the name of legacy circles.
  *
  * WHY THIS EXISTS — the engine's `deriveCircle` (circle.ts in @team-monet/core) derives a
- * per-folder slug like `code-6849de25` and the engine's `circle_aliases` table maps that slug
- * to a friendly name like `example-circle`. That couples a project's circle to the *local path* the
+ * per-folder slug like `code-6849de25`, which the engine's `circle_aliases` table may map to a
+ * friendly name like `example-circle`. That couples a project's circle to the *local path* the
  * repo happens to be checked out at — so the same repo, checked out at a different path on a
  * second machine (or after a `mv`), derives a DIFFERENT folder-hash and silently routes to a
- * fresh empty circle, orphaning every concept already stored under the old slug.
+ * fresh empty circle — and it mints a circle for every folder a session happens to start in.
  *
- * Resolving from the git REMOTE instead of the folder makes a project's circle stable across
- * machines and paths — which is what makes the shared `~/.monet` store actually live up to
- * "syncs across the user's machines." The map is stored in the same SQLite store so it syncs
- * with the rest of the brain.
+ * A circle is therefore a project with members: git remotes (stable across machines, paths,
+ * subfolders and worktrees) and folders (machine-local). Members live in `remote_circle_map` and
+ * `folder_circle_map` in the same SQLite store; neither table is part of the delta sync payload
+ * (see circle-members.ts in @team-monet/core).
  *
  * INVARIANTS PRESERVED (hard constraints — see the engine's circle.ts):
- *  (1) `scopeContext ≠ defaultCircle` — the engine must never start deriving the circle from
- *      the folder/scopeContext itself. This module STILL returns a concrete string and passes
- *      it to MonetCore as `defaultCircle`; the engine never derives. Unchanged.
- *  (2) read/write circle symmetry — every circle-accepting engine op filters `circle = ?`.
- *      The map table here is client-owned metadata the engine never reads; engine code is
- *      untouched, so its symmetry is untouched.
+ *  (1) `scopeContext ≠ defaultCircle` — the engine never derives the circle from the folder or
+ *      scopeContext itself. This module resolves it and passes it to MonetCore as `defaultCircle`:
+ *      a circle name, or null for a location that belongs to no project (unassigned).
+ *  (2) read/write circle symmetry — every circle-accepting engine op filters `circle = ?`. The
+ *      member tables are read here to choose the session's circle, and written by this module's
+ *      backward-compatibility step and the engine's `memory_circle_manage` actions; no memory op
+ *      reads or writes its rows through them, so the symmetry is untouched.
  *
- * BACKWARD COMPAT / ANTI-ORPHAN — the old folder-hash slug (e.g. `code-6849de25`) may already
- * be aliased in the engine's `circle_aliases` table to a friendly name (e.g. `example-circle`) that
- * already holds the user's memory. If the new remote-based resolution silently returned a
- * fresh repo-name circle, that memory would be orphaned. So when we derive a candidate from a
- * remote, we FIRST check whether the folder-hash slug for the same dir already aliases
- * somewhere — if it does, we follow the alias to its `to_name` and record the remote against
- * THAT. This makes remote-based resolution backward-compatible by construction for every repo
- * that already has stored memory.
+ * BACKWARD COMPAT / ANTI-ORPHAN — a location that is no project's member may still have memory
+ * under the name the previous derivation gave it: the folder-hash slug, or for a repo also the
+ * remote-derived name, each followed through `circle_aliases` to a friendly name. When such a
+ * name already holds memory (concepts or observations), resolution keeps it and records this
+ * location as a member, so the mapping is explicit from then on and no memory is orphaned. A name
+ * that holds nothing is never used, and a remote-less `/` or home directory never takes this step:
+ * sessions land there by accident, and their legacy circles collected unrelated projects. Every
+ * other location is unassigned until the user says which project it belongs to.
  *
  * PER-USER CONSOLIDATION — several repos and folders become one project by being members of one
  * circle (`memory_circle_manage` join/create record them in `remote_circle_map`/`folder_circle_map`).
@@ -208,7 +210,8 @@ const CANDIDATE_LIMIT = 5;
  * Likely projects for an unassigned location, from cheap signals only — no embedding, no network,
  * no git process per child: circles of other remotes in the same host/org, circles of member folders
  * and member repos directly beneath this folder, and circles whose name matches the repo or folder
- * name once a folder-hash suffix is stripped. Archived circles are left out.
+ * name once a folder-hash suffix is stripped. Archived circles are left out, and so are the legacy
+ * folder-hash circles of `/` and the home directory from the name match.
  */
 function findCandidates(raw: Database.Database, location: CircleLocation, dir: string, home: string): string[] {
   const out = new Set<string>();
@@ -241,7 +244,11 @@ function findCandidates(raw: Database.Database, location: CircleLocation, dir: s
 
   const base = (location.remote ?? location.folder).split(/[\\/]/).pop()?.toLowerCase() ?? "";
   if (base) {
+    // The legacy folder-hash circles of `/` and the home directory collected whatever sessions
+    // landed there by accident, so a name match on them points at no project.
+    const accidental = new Set([deriveFolderCircle(path.sep), deriveFolderCircle(home)]);
     for (const name of knownCircleNames(raw)) {
+      if (accidental.has(name)) continue;
       const stem = name.toLowerCase().replace(/-[0-9a-f]{8}$/, "");
       if (stem === base || stem.startsWith(`${base}-`) || base.startsWith(`${stem}-`)) add(name);
     }

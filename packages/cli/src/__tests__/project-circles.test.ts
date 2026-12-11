@@ -153,6 +153,23 @@ describe("resolveSessionCircle", () => {
     expect(resolveSessionCircle(join(home, "code")).circle).toBeNull();
   });
 
+  it("the legacy circles of / and home are never offered as name-match candidates", () => {
+    const home = process.env.HOME!;
+    const db = store();
+    plantConcept(db, coreDeriveCircle(home)); // e.g. home-1a2b3c4d: name-matches anything called "home"
+    plantConcept(db, coreDeriveCircle("/"));
+    plantConcept(db, "home-notes"); // a real circle whose name matches
+    db.close();
+
+    const elsewhere = join(root, "elsewhere", "home");
+    mkdirSync(elsewhere, { recursive: true });
+    for (const dir of [home, elsewhere]) {
+      const { circle, location } = resolveSessionCircle(dir);
+      expect(circle).toBeNull();
+      expect(location.candidates).toEqual(["home-notes"]);
+    }
+  });
+
   it("a legacy folder circle that holds memory is kept and its membership recorded", () => {
     const folder = join(root, "notes");
     mkdirSync(folder);

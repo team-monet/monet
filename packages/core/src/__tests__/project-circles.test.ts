@@ -5,6 +5,7 @@
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
+import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -122,6 +123,71 @@ describe("unassigned session", () => {
     } finally {
       await cleanup();
     }
+  });
+});
+
+/** Every `table.column` holding the unassigned placeholder, across every table in the store. */
+function unassignedRows(path: string): string[] {
+  const db = new Database(path, { readonly: true });
+  try {
+    const hits: string[] = [];
+    for (const { name } of db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>) {
+      for (const { name: column } of db.prepare(`PRAGMA table_info("${name}")`).all() as Array<{ name: string }>) {
+        const { n } = db.prepare(`SELECT COUNT(*) AS n FROM "${name}" WHERE instr(CAST("${column}" AS TEXT), ?) > 0`).get(UNASSIGNED_CIRCLE) as { n: number };
+        if (n > 0) hits.push(`${name}.${column}`);
+      }
+    }
+    return hits.sort();
+  } finally {
+    db.close();
+  }
+}
+
+describe("reads in an unassigned session", () => {
+  // Reads do write — memory_fetch bumps usefulness and its activity component, and every call is a
+  // moment in the ledger — so this checks the store itself rather than trusting that they do not.
+  async function readEverything(path: string, momentSpoolPath?: string): Promise<number> {
+    const seed = core(path, "acme");
+    await seed.store("the deploy pipeline uses a blue green rollout");
+    await seed.store("the deploy pipeline needs approval from ops");
+    await seed.declare({ species: "rule", stage: "deploy", content: "Ask before deploying.", severity: "advisory", scope: "domain", circle: "*" });
+    seed.close();
+    const c = new MonetCore(path, {
+      tauAttach: 1.1, tauAmbiguous: 1.1, defaultCircle: null, circleLocation: { remote: null, folder: "/" },
+      ...(momentSpoolPath !== undefined ? { momentSpoolPath } : {}),
+    });
+    const { call, cleanup } = await pair(c);
+    let fetched = 0;
+    try {
+      const found = await call("memory_search", { query: "deploy pipeline" });
+      for (const card of found.body.results) {
+        expect((await call("memory_fetch", { id: card.id })).isError).toBe(false);
+        fetched++;
+      }
+      await call("memory_fetch", { id: found.body.results[0].id, observations: true });
+      await call("agent_context");
+      await call("stage_lookup", { stage: "deploy" });
+      await call("memory_overview");
+      await call("memory_list");
+      if (momentSpoolPath !== undefined) c.momentConformance(); // folds the spool into the ledger tables
+    } finally {
+      await cleanup();
+    }
+    return fetched;
+  }
+
+  it("search and fetch write no row under the unassigned placeholder in any table", async () => {
+    const path = dbPath();
+    expect(await readEverything(path)).toBeGreaterThan(0);
+    expect(unassignedRows(path)).toEqual([]);
+  });
+
+  it("with the moment ledger on, the placeholder appears only in its call telemetry", async () => {
+    const path = dbPath();
+    expect(await readEverything(path, join(path, "..", "moments.jsonl"))).toBeGreaterThan(0);
+    // The ledger records which project a call ran in; for a session in none, that is the placeholder
+    // — a recorded fact ("no project"), distinct from NULL ("not recorded"). Nothing else carries it.
+    expect(unassignedRows(path)).toEqual(["governed_moments.circle", "moment_reads.circle"]);
   });
 });
 
