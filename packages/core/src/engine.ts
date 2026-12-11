@@ -35,6 +35,7 @@ import type { MomentConformance, MomentCounts } from "./moment-ledger";
 import type { MomentRun } from "./moment-spool";
 import { hasCoveringSkeletonSurface, inspectSkeletonMirrors } from "./skeleton-mirror";
 import { MONET_SCHEMA_VERSION } from "./schema-version";
+import { CIRCLE_MEMBER_SCHEMA_SQL, UNASSIGNED_CIRCLE, type CircleLocation, type CircleMember } from "./circle-members";
 import {
   EmbeddingProvider,
   HashingEmbeddingProvider,
@@ -2684,8 +2685,14 @@ export interface MonetCoreOptions {
   /** Where this runtime is working (repo/path) — recorded on the session (ADR §3.6). */
   scopeContext?: string;
   /** Circle used when a caller doesn't pass one. Lets a single shared store isolate per project:
-   *  the runtime derives a stable circle from the working tree and every memory op lands in it. Default "default". */
-  defaultCircle?: string;
+   *  the runtime derives a stable circle from the working tree and every memory op lands in it. Default "default".
+   *  `null` means the session belongs to no project yet (see circle-members.ts): reads see global
+   *  members only, and the MCP layer refuses writes until the location joins a project. */
+  defaultCircle?: string | null;
+  /** Where the session runs, as the host resolved it. Present only for a host that resolves circles
+   *  by project membership; its presence is what makes the MCP layer refuse writes into unknown or
+   *  unassigned circles, and what `memory_circle_manage` join/create record as a member. */
+  circleLocation?: CircleLocation;
   /** A concept unconfirmed for longer than this drifts active→stale (ADR §4.4). Default 30d. */
   staleAfterMs?: number;
   /** Id generator (default randomUUID). Inject a deterministic sequence for reproducible eval/tests. */
@@ -2901,6 +2908,9 @@ export class MonetCore {
   private agentId: string;
   private scopeContext: string | null;
   private defaultCircle: string;
+  /** True while the session belongs to no project; cleared when the location joins one. */
+  private unassigned: boolean;
+  private circleLocation: CircleLocation | null;
   private staleAfterMs: number;
   private sessionId: string | null = null; // lazily opened on first write/checkpoint
   private graphEnabled: boolean;
@@ -3022,7 +3032,9 @@ export class MonetCore {
           `never a circle a store or concept lives in.`,
       );
     }
-    this.defaultCircle = opts.defaultCircle ?? "default";
+    this.unassigned = opts.defaultCircle === null;
+    this.defaultCircle = opts.defaultCircle === null ? UNASSIGNED_CIRCLE : (opts.defaultCircle ?? "default");
+    this.circleLocation = opts.circleLocation ?? null;
     this.staleAfterMs = opts.staleAfterMs ?? 30 * 24 * 60 * 60 * 1000; // 30 days
     this.graphEnabled = opts.graphEnabled ?? true;
     // Sets tauAttach/tauAmbiguous/edgeSimMin from this.embedder + explicitThresholdOpts (both
@@ -4059,6 +4071,7 @@ export class MonetCore {
       );
       CREATE INDEX IF NOT EXISTS idx_ca_to ON circle_aliases(to_name);
     `);
+    this.db.exec(CIRCLE_MEMBER_SCHEMA_SQL);
     // upsertEdge() is v8 component-backed and graph migration may invoke it before the v8 sentinel
     // block below, so materialize the legacy base column before any graph backfill runs.
     const earlyEdgeCols = this.db.prepare(`PRAGMA table_info(memory_edge)`).all() as Array<{ name: string }>;
@@ -8297,6 +8310,99 @@ export class MonetCore {
   /** The circle applied when a caller passes none (per-project isolation in a shared store). */
   getDefaultCircle(): string {
     return this.defaultCircle;
+  }
+
+  // ---- project membership (see circle-members.ts) ---------------------------
+
+  /** True while this session's location belongs to no project. */
+  isUnassigned(): boolean {
+    return this.unassigned;
+  }
+
+  /** The host-resolved location, or null for a host that does not resolve circles by membership. */
+  getCircleLocation(): CircleLocation | null {
+    return this.circleLocation;
+  }
+
+  /**
+   * Does `name` already name a circle — one holding memory or normative rows, an alias, or project
+   * members? The unassigned sentinel and the breadth marker never do.
+   */
+  circleExists(name: string): boolean {
+    if (name === UNASSIGNED_CIRCLE || name === BREADTH_CIRCLE || name.trim() === "") return false;
+    const one = (sql: string, ...params: string[]): boolean => this.db.prepare(sql).get(...params) !== undefined;
+    return one(`SELECT 1 FROM circle_aliases WHERE from_name = ? OR to_name = ? LIMIT 1`, name, name)
+      || one(`SELECT 1 FROM concepts WHERE circle = ? LIMIT 1`, name)
+      || one(`SELECT 1 FROM observations WHERE circle = ? LIMIT 1`, name)
+      || one(`SELECT 1 FROM lifecycle_edges WHERE circle = ? LIMIT 1`, name)
+      || one(`SELECT 1 FROM ratifications WHERE circle = ? LIMIT 1`, name)
+      || one(`SELECT 1 FROM remote_circle_map WHERE circle = ? LIMIT 1`, name)
+      || one(`SELECT 1 FROM folder_circle_map WHERE circle = ? LIMIT 1`, name);
+  }
+
+  /** Members of `circle` (resolved through aliases), or of every circle when omitted. */
+  listCircleMembers(circle?: string): CircleMember[] {
+    const where = circle === undefined ? "" : " WHERE circle = ?";
+    const params = circle === undefined ? [] : [this.resolveCircle(circle)];
+    const remotes = this.db.prepare(`SELECT remote_url AS member, circle FROM remote_circle_map${where} ORDER BY remote_url`)
+      .all(...params) as Array<{ member: string; circle: string }>;
+    const folders = this.db.prepare(`SELECT folder_path AS member, circle FROM folder_circle_map${where} ORDER BY folder_path`)
+      .all(...params) as Array<{ member: string; circle: string }>;
+    return [
+      ...remotes.map((row) => ({ kind: "remote" as const, ...row })),
+      ...folders.map((row) => ({ kind: "folder" as const, ...row })),
+    ];
+  }
+
+  /**
+   * Make this session's location a member of `circle`: its repo remote when it has one, else its
+   * folder. `create` requires the name to be new; otherwise the circle must already exist. A
+   * location that was a member elsewhere moves. The session itself moves to the circle at once, so
+   * the write that prompted the question can be retried without a restart.
+   */
+  joinCircle(circle: string, opts: { create: boolean }): { circle: string; member: CircleMember; previous: string | null } {
+    const location = this.circleLocation;
+    if (location === null) throw new Error("this runtime does not resolve circles by location, so there is no location to join");
+    const name = circle.trim();
+    if (name === "" || name !== circle) throw new Error("circle name must be non-empty with no leading or trailing whitespace");
+    if (name === BREADTH_CIRCLE || name === UNASSIGNED_CIRCLE) throw new Error(`'${name}' is reserved and cannot be a project`);
+    const exists = this.circleExists(name);
+    if (opts.create && exists) throw new Error(`circle '${name}' already exists; join it instead`);
+    if (!opts.create && !exists) throw new Error(`no circle named '${name}'; create it, or pick one from list`);
+    const target = this.resolveCircle(name);
+    const member: CircleMember = location.remote !== null
+      ? { kind: "remote", member: location.remote, circle: target }
+      : { kind: "folder", member: location.folder, circle: target };
+    const previous = this.db.immediateTransaction((): string | null => {
+      const table = member.kind === "remote" ? "remote_circle_map" : "folder_circle_map";
+      const key = member.kind === "remote" ? "remote_url" : "folder_path";
+      const prior = this.db.prepare(`SELECT circle FROM ${table} WHERE ${key} = ?`).get(member.member) as { circle: string } | undefined;
+      this.db.prepare(
+        `INSERT INTO ${table} (${key}, circle) VALUES (?, ?) ON CONFLICT(${key}) DO UPDATE SET circle = excluded.circle`,
+      ).run(member.member, target);
+      return prior?.circle ?? null;
+    })();
+    this.defaultCircle = target;
+    this.unassigned = false;
+    return { circle: target, member, previous };
+  }
+
+  /** Remove a member (a remote key or folder path exactly as listed). Null when it was not one. */
+  removeCircleMember(member: string): CircleMember | null {
+    for (const [kind, table, key] of [["remote", "remote_circle_map", "remote_url"], ["folder", "folder_circle_map", "folder_path"]] as const) {
+      const row = this.db.prepare(`SELECT circle FROM ${table} WHERE ${key} = ?`).get(member) as { circle: string } | undefined;
+      if (row !== undefined) {
+        this.db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(member);
+        return { kind, member, circle: row.circle };
+      }
+    }
+    return null;
+  }
+
+  /** A rename or merge carries the source circle's members along with its memory. */
+  private moveCircleMembers(from: string, to: string): void {
+    this.db.prepare(`UPDATE remote_circle_map SET circle = ? WHERE circle = ?`).run(to, from);
+    this.db.prepare(`UPDATE folder_circle_map SET circle = ? WHERE circle = ?`).run(to, from);
   }
 
   /** The circle a concept lives in, or null if it doesn't exist — for id-based scope enforcement. */
@@ -16230,7 +16336,10 @@ export class MonetCore {
       const hasNormative =
         !!this.db.prepare(`SELECT 1 FROM lifecycle_edges WHERE circle = ? LIMIT 1`).get(from) ||
         !!this.db.prepare(`SELECT 1 FROM ratifications WHERE circle = ? LIMIT 1`).get(from);
-      if (!hasConcepts && !hasAlias && !hasNormative) throw new Error(`circle not found: ${from}`);
+      const hasMembers =
+        !!this.db.prepare(`SELECT 1 FROM remote_circle_map WHERE circle = ? LIMIT 1`).get(from) ||
+        !!this.db.prepare(`SELECT 1 FROM folder_circle_map WHERE circle = ? LIMIT 1`).get(from);
+      if (!hasConcepts && !hasAlias && !hasNormative && !hasMembers) throw new Error(`circle not found: ${from}`);
 
       // ONE STAMP FOR THE WHOLE RENAME, computed before any table moves so rule_bindings (kept here,
       // never part of the shared helper below — see that method's own comment for why) and every
@@ -16298,6 +16407,7 @@ export class MonetCore {
         .run(from, to, to);
       // Flatten chains: any alias that pointed to `from` should now point to `to`.
       this.db.prepare(`UPDATE circle_aliases SET to_name = ? WHERE to_name = ?`).run(to, from);
+      this.moveCircleMembers(from, to);
       // THE GOVERNED-MOMENT POPULATION MOVES TOO, and it is NOT in moveCircleScopedTables above.
       //
       // Kept here rather than added to that helper for the same reason `rule_bindings` is: the
@@ -17068,6 +17178,7 @@ export class MonetCore {
           )
           .run(from, into, into);
         this.db.prepare(`UPDATE circle_aliases SET to_name = ? WHERE to_name = ?`).run(into, from);
+        this.moveCircleMembers(from, into);
         // THE GOVERNED-MOMENT POPULATION MOVES WITH THE ALIAS, exactly as in renameCircle.
         //
         // THE RULE THIS FOLLOWS, since it is now two call sites and no longer an incident: ANY path

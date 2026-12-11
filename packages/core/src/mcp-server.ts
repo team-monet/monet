@@ -447,6 +447,15 @@ export function ok(content: object): CallToolResult {
 function err(message: string): CallToolResult {
   return { content: [{ type: "text", text: message }], isError: true };
 }
+/** A refused call whose reason is machine-readable: same error shape, JSON body. */
+function refusal(payload: Record<string, unknown>): CallToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: true };
+}
+/** Carried by agent_context and by every refused write while the session belongs to no project. */
+const UNASSIGNED_INSTRUCTION =
+  "This location belongs to no project, so writes are refused (reads work). Ask the user whether it belongs to " +
+  "an existing project (`candidates` are likely ones) or is a new one, then call memory_circle_manage with " +
+  "action 'join' or 'create' and `circle`. The location is remembered; it is not asked again.";
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
@@ -634,6 +643,8 @@ type CircleArchiveResponse = { action: "archived"; circle: string };
 type CircleUnarchiveResponse = { action: "unarchived"; circle: string };
 type CircleListResponse = {
   circles: Array<{ circle: string; concepts: number; lastActivity: number; archived: boolean }>;
+  /** Project members by circle; absent when no circle has any. */
+  members?: Record<string, string[]>;
 };
 
 /**
@@ -804,8 +815,38 @@ export function registerMonetCoreTools(
   // circle the local client derived from the working tree) — so one shared store isolates per project.
   // resolveCircleName() transparently follows circle_aliases, so a caller using an old name routes to
   // the canonical circle without needing to know about the rename.
-  const dc = core.getDefaultCircle();
-  const scope = (circle?: string): string => core.resolveCircleName(circle ?? dc);
+  // Read at call time, not captured once: joining a project moves the session's default mid-process.
+  const scope = (circle?: string): string => core.resolveCircleName(circle ?? core.getDefaultCircle());
+
+  /**
+   * NEVER MINT A CIRCLE SILENTLY. For a host that resolves circles by project membership (it passed a
+   * location), a write must land in a circle that already exists: the session's own project, or an
+   * explicitly named existing circle. An unassigned session's write, and a write naming an unknown
+   * circle, come back as a structured refusal the agent can act on — ask the user, join or create
+   * the project, retry — instead of creating a circle nobody chose. `*` homes at the session circle,
+   * so it needs a project too. Hosts without a location keep the original behaviour.
+   */
+  const projectGuard = (circle: string | undefined): CallToolResult | null => {
+    const location = core.getCircleLocation();
+    if (location === null) return null;
+    if (circle === undefined || circle === BREADTH_CIRCLE) {
+      if (!core.isUnassigned()) return null;
+      return refusal({
+        refused: "unassigned",
+        location: { ...(location.remote !== null ? { remote: location.remote } : {}), folder: location.folder },
+        ...(location.candidates !== undefined && location.candidates.length > 0 ? { candidates: location.candidates } : {}),
+        instruction: UNASSIGNED_INSTRUCTION,
+      });
+    }
+    if (core.circleExists(circle)) return null;
+    return refusal({
+      refused: "unknown-circle",
+      circle,
+      instruction:
+        "No circle has this name and writes never create one. Use an existing circle (memory_circle_manage list), " +
+        "or ask the user and create the project with memory_circle_manage create.",
+    });
+  };
 
   /**
    * Which model an agent-scoped rule compensates for. HOST-SUPPLIED, never asked of the agent: the
@@ -1077,6 +1118,8 @@ export function registerMonetCoreTools(
         ),
     },
     async ({ content, circle, kind, sourceRefs, resolution, attachTo, rule }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       // Budget check FIRST — ahead of the snapshot below, which reads the store. Content the
       // embedder cannot fully read is refused before this call costs a query, and the message tells
       // the caller how to succeed on the retry (see ContentExceedsEmbedderWindowError). core.store()
@@ -1297,6 +1340,8 @@ export function registerMonetCoreTools(
       sourceRefs: z.array(z.string()).optional(),
     },
     async ({ species, withdraw, stage, content, exitsEvidence, severity, scope: ruleScope, modelTag, reason, declaredBy, circle, sourceRefs }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       // RAW, UNDISTORTED — memory_declare-scoped (review fix — Codex round 2, item 1). declare()
       // itself must be able to tell "the caller said nothing about circle" (`undefined` — preserves
       // an existing binding's circle, including breadth) from "the caller explicitly named the
@@ -1584,6 +1629,8 @@ export function registerMonetCoreTools(
       circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Candidate's circle; omit for default."),
     },
     async ({ candidateId, verdict, memberRuleIds, packet, entrance, battery, ratifiedBy, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         const resolvedCircle = scope(circle);
@@ -2207,6 +2254,8 @@ export function registerMonetCoreTools(
     "Store one coherent body synthesized from all of a concept's observations. Clears `needsSynthesis` and records a revision.",
     { id: z.string(), body: z.string(), circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Concept's circle; defaults to session circle.") },
     async ({ id, body, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         if (core.circleOf(id) !== scope(circle)) return err(`concept not found: ${id}`); // scope enforcement
@@ -2275,6 +2324,8 @@ export function registerMonetCoreTools(
     "memory_checkpoint",
     { description: checkpointDescription, inputSchema: checkpointSchema },
     trackedCheckpointHandler(async ({ circle, inbox, workstream }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         const resolvedCircle = scope(circle);
@@ -2533,6 +2584,8 @@ export function registerMonetCoreTools(
       circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Concept's circle; defaults to session circle."),
     },
     async ({ conceptId, detail, observationId, kind, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         if (core.circleOf(conceptId) !== scope(circle)) return err(`concept not found: ${conceptId}`); // scope enforcement
@@ -2562,6 +2615,8 @@ export function registerMonetCoreTools(
       conceptBId: z.string().optional().describe("Second possible-duplicate or extraction-candidate concept. Dismissal clears both flag types between the pair."),
     },
     async ({ contradictionId, decision, body, contradictedObservationId, resolvedBy, circle, conceptAId, conceptBId }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         // --- Pair-flag dismissal path (possible-duplicate AND extraction-candidate) ---
@@ -2630,6 +2685,8 @@ export function registerMonetCoreTools(
         .describe("Source concept's circle; defaults to the session circle."),
     },
     async ({ conceptId, observationIds, destConceptId, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         if (core.circleOf(conceptId) !== scope(circle)) return err(`concept not found: ${conceptId}`);
@@ -2668,6 +2725,8 @@ export function registerMonetCoreTools(
         .describe('"auto" (default when omitted) merges into a destination match, removing the source concept; "forceNew" keeps distinct and flags a near match — choose it when identity is uncertain.'),
     },
     async ({ id, ids, toCircle, circle, resolution }) => {
+      const refused = projectGuard(circle) ?? projectGuard(toCircle);
+      if (refused !== null) return refused;
       // memory_reassign_circle is a multi-circle op (source + dest). Snapshot uses the session
       // default as the prewarm anchor — documented choice: the "from" circle is a migration source
       // and may not reflect the agent's working context; the session default is the stable anchor.
@@ -2948,6 +3007,8 @@ export function registerMonetCoreTools(
       circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Concept's circle; defaults to the session circle."),
     },
     async ({ id, ids, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         if (id !== undefined && ids !== undefined) return err("provide exactly one of `id` or `ids`, not both");
@@ -2993,6 +3054,8 @@ export function registerMonetCoreTools(
       circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Concept's circle; defaults to the session circle."),
     },
     async ({ id, ids, circle }) => {
+      const refused = projectGuard(circle);
+      if (refused !== null) return refused;
       const capturedBlock = capturePrewarmSnapshot(scope(circle));
       try {
         if (id !== undefined && ids !== undefined) return err("provide exactly one of `id` or `ids`, not both");
@@ -3018,22 +3081,44 @@ export function registerMonetCoreTools(
 
   server.tool(
     "memory_circle_manage",
-    "Manage project-locality circles. Rename preserves the old name as an alias. Merge moves all concepts; forceNew (default) keeps near matches distinct and flags them, while auto deduplicates. Archive hides a circle from store-wide recall/listing without deleting it; unarchive restores it. List includes archived circles. Use entities/edges, not circles, for topics.",
+    "Manage project circles. A project is a circle whose members (repo remotes, folders) resolve sessions to it. Create makes a new project with this session's location (its repo remote, else its folder) as a member; join adds the location to an existing one; members lists a circle's members (default: the session's); remove drops a `member`. Rename preserves the old name as an alias and carries members. Merge moves all concepts and members; forceNew (default) keeps near matches distinct and flags them, while auto deduplicates. Archive hides a circle from store-wide recall/listing without deleting it; unarchive restores it. List includes archived circles and members. Use entities/edges, not circles, for topics.",
     {
-      action: z.enum(["rename", "merge", "archive", "unarchive", "list"]),
-      circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Rename/merge source or archive/unarchive target; required for those actions."),
+      action: z.enum(["create", "join", "members", "remove", "rename", "merge", "archive", "unarchive", "list"]),
+      circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Create/join target, rename/merge source, or archive/unarchive target; required for those actions."),
+      member: z.string().optional().describe("Member to remove, exactly as members lists it."),
       to: z.string().max(CIRCLE_NAME_MAX_CHARS).optional().describe("Rename or merge destination."),
       resolution: z
         .enum(["auto", "forceNew"])
         .optional()
         .describe('Merge mode: "auto" deduplicates; "forceNew" (default) keeps distinct and flags near matches.'),
     },
-    async ({ action, circle, to, resolution }) => {
+    async ({ action, circle, to, resolution, member }) => {
       // memory_circle_manage is a multi-circle op (rename/merge touch source+dest circles; archive/
       // unarchive/list touch a single circle but the caller's working context is the session default).
       // Snapshot uses the session default as the prewarm anchor — documented choice.
       const capturedBlock = capturePrewarmSnapshot(scope());
       try {
+        if (action === "create" || action === "join") {
+          if (!circle) return err(`${action} requires \`circle\``);
+          const r = core.joinCircle(circle, { create: action === "create" });
+          return mutOk({
+            action: action === "create" ? "created" : "joined",
+            circle: r.circle,
+            member: r.member.member,
+            ...(r.previous !== null && r.previous !== r.circle ? { movedFrom: r.previous } : {}),
+          }, "memory_circle_manage", capturedBlock);
+        }
+        if (action === "members") {
+          if (circle === undefined && core.isUnassigned()) return err("this session belongs to no project; name `circle`");
+          const target = scope(circle);
+          return readOk({ circle: target, members: core.listCircleMembers(target).map((m) => m.member) }, "memory_circle_manage", capturedBlock);
+        }
+        if (action === "remove") {
+          if (!member) return err("remove requires `member`");
+          const removed = core.removeCircleMember(member);
+          if (removed === null) return err(`not a member of any circle: ${member}`);
+          return mutOk({ action: "removed", member: removed.member, circle: removed.circle }, "memory_circle_manage", capturedBlock);
+        }
         if (action === "rename") {
           if (!circle) return err("rename requires `circle`");
           if (!to) return err("rename requires `to`");
@@ -3076,8 +3161,11 @@ export function registerMonetCoreTools(
           return mutOk(response, "memory_circle_manage", capturedBlock);
         }
         // list — read-only (enumerate circles)
+        const members: Record<string, string[]> = {};
+        for (const m of core.listCircleMembers()) (members[m.circle] ??= []).push(m.member);
         const response: CircleListResponse = {
           circles: core.listCircles(undefined, { includeArchived: true }),
+          ...(Object.keys(members).length > 0 ? { members } : {}),
         };
         return readOk(response, "memory_circle_manage", capturedBlock);
       } catch (e) {
@@ -3092,7 +3180,9 @@ export function registerMonetCoreTools(
     { circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional() },
     async ({ circle }) => {
       const resolvedCircle = scope(circle);
-      const state = core.prewarm(circle ?? dc);
+      const state = core.prewarm(circle ?? core.getDefaultCircle());
+      const location = core.getCircleLocation();
+      const unassigned = circle === undefined && core.isUnassigned() && location !== null;
 
       const {
         stageIndex: stageIndexFull,
@@ -3106,7 +3196,13 @@ export function registerMonetCoreTools(
       const openInboxItems = core.getWorkstreamInbox(resolvedCircle)?.payload.items
         .filter((item) => item.state === "open").length ?? 0;
       const baseContentWithoutMirrorOrSkeleton = {
-        circle: resolvedCircle,
+        circle: unassigned ? null : resolvedCircle,
+        ...(unassigned ? {
+          unassigned: {
+            ...(location.candidates !== undefined && location.candidates.length > 0 ? { candidates: location.candidates } : {}),
+            instruction: UNASSIGNED_INSTRUCTION,
+          },
+        } : {}),
         ...(state.resolvedFrom !== undefined ? { resolvedFrom: state.resolvedFrom } : {}),
         ...(openWorkstreams > 0 || openInboxItems > 0
           ? { open: { workstreams: openWorkstreams, inboxItems: openInboxItems } }

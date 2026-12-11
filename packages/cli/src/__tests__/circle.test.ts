@@ -6,13 +6,14 @@ import { execFileSync } from "node:child_process";
 import Database from "better-sqlite3";
 import {
   deriveCircle,
+  resolveSessionCircle,
   canonicalRemoteKey,
   defaultNameFromRemote,
   deriveCallerId,
   deriveProjectId,
   DEFAULT_CALLER_ID,
 } from "../circle";
-import { MonetCore, deriveCircle as coreDeriveCircle, MONET_SCHEMA_VERSION, readStoredSchemaVersion, storeSchemaCeilingError } from "@team-monet/core";
+import { MonetCore, deriveCircle as coreDeriveCircle, MONET_SCHEMA_VERSION, readStoredSchemaVersion, storeSchemaCeilingError, UNASSIGNED_CIRCLE } from "@team-monet/core";
 
 // Lets one test make the pre-open peek answer what it saw BEFORE a store moved. Every other test
 // sees the real reader: with no `answer` set, this delegates.
@@ -249,15 +250,12 @@ describe("deriveCircle — resolution order", () => {
     expect(row.circle).toBe("my-circle");
   });
 
-  it("unmapped genuinely-new remote → returns host/org/repo name but writes NO remote_circle_map row", () => {
-    // The default circle name is a pure deterministic function of the remote (host/org/repo),
-    // so it is stable across machines without a persisted row. Not writing avoids locking in
-    // a mapping before a pre-publish migration can seed the correct one — on a second machine
-    // where folderSlug differs, the Class-B probe would miss the old memory and lock in a
-    // repo-name circle the migration would then have to fight.
+  it("unmapped genuinely-new remote → unassigned (null), writes NO remote_circle_map row", () => {
+    // Nothing is minted: a repo that is no project's member and whose legacy names hold no memory
+    // belongs to no project until the user says which one.
     const repo = makeRepo("git@github.com:acme/widgets.git");
     const circle = deriveCircle(repo);
-    expect(circle).toBe("github.com-acme-widgets"); // host/org/repo, slashes → hyphens
+    expect(circle).toBeNull();
 
     const db = openStore();
     const row = db.prepare("SELECT circle FROM remote_circle_map WHERE remote_url = ?").get("github.com/acme/widgets") as { circle: string } | undefined;
@@ -266,12 +264,10 @@ describe("deriveCircle — resolution order", () => {
     expect(row).toBeUndefined();
   });
 
-  it("no-remote / not-a-git-repo → folder-hash fallback (today's behavior), no map write", () => {
+  it("no-remote / not-a-git-repo with no registered folder → unassigned, no member write", () => {
     const plain = mkdtempSync(join(tmpdir(), "plain-folder-"));
     const circle = deriveCircle(plain);
-    // The engine's folder-hash deriveCircle produces <basename>-<8-hex>. The basename may
-    // itself contain hyphens (mkdtemp prefixes them), so anchor only on the 8-hex suffix.
-    expect(circle).toMatch(/-[0-9a-f]{8}$/);
+    expect(circle).toBeNull();
 
     // The no-remote branch no longer writes a synthetic local: row (it was never read back).
     // The table may not even be created; if it is, it must be empty of local: rows.
@@ -282,10 +278,10 @@ describe("deriveCircle — resolution order", () => {
     expect(localRow).toBeUndefined();
   });
 
-  it("git unavailable / repo without origin → folder-hash fallback, no throw", () => {
+  it("git unavailable / repo without origin → unassigned, no throw", () => {
     const repo = makeRepo(null); // a git repo with NO origin remote
     const circle = deriveCircle(repo);
-    expect(circle).toMatch(/-[0-9a-f]{8}$/);
+    expect(circle).toBeNull();
   });
 
   it("map-hit with a hermetic fixture repo → returns the mapped circle", () => {
@@ -365,12 +361,14 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
   it("SSH and HTTPS checkouts of the same repo (same host) derive the same circle", () => {
     const sshRepo = makeRepo("git@github.com:acme/widgets.git", "aw-ssh");
     const httpsRepo = makeRepo("https://github.com/acme/widgets", "aw-https");
-    // First call: genuinely-new, no map write (P1: no-persist for genuinely-new).
-    const sshCircle = deriveCircle(sshRepo);
-    // The HTTPS repo's canonical key is identical (same host), so both return the same default.
-    const httpsCircle = deriveCircle(httpsRepo);
-    expect(sshCircle).toBe("github.com-acme-widgets");
-    expect(httpsCircle).toBe("github.com-acme-widgets");
+    // Both canonicalize to the same member key, so one membership row serves both checkouts.
+    expect(resolveSessionCircle(sshRepo).location.remote).toBe("github.com/acme/widgets");
+    expect(resolveSessionCircle(httpsRepo).location.remote).toBe("github.com/acme/widgets");
+    const db = openStore();
+    db.prepare(`INSERT INTO remote_circle_map (remote_url, circle) VALUES (?, ?)`).run("github.com/acme/widgets", "widgets");
+    db.close();
+    expect(deriveCircle(sshRepo)).toBe("widgets");
+    expect(deriveCircle(httpsRepo)).toBe("widgets");
   });
 
   it("two different remotes pre-mapped to example-circle both return example-circle (consolidation via remote_circle_map)", () => {
@@ -396,12 +394,7 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
 
     // Discover the folder-hash slug the engine would produce for this path (same trick as the
     // alias-following test: momentarily drop origin, derive, restore).
-    const slug = (() => {
-      execFileSync("git", ["remote", "remove", "origin"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      const s = deriveCircle(repo);
-      execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/widgets.git"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      return s;
-    })();
+    const slug = coreDeriveCircle(repo);
     expect(slug).toMatch(/-[0-9a-f]{8}$/);
 
     // Plant a concept directly under the raw slug (NO alias row — that's the point). The
@@ -458,11 +451,10 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
     console.error = (...a: unknown[]) => { logged = a.map(String).join(" "); };
     try {
       const circle = deriveCircle(repo);
-      // SAFE degradation: the folder-hash slug, NOT the repo-name default "github.com-acme-widgets".
-      expect(circle).toMatch(/-[0-9a-f]{8}$/);
-      expect(circle).not.toBe("github.com-acme-widgets");
+      // SAFE degradation: unassigned, which writes nothing — never a minted circle.
+      expect(circle).toBeNull();
       // The outer catch must have fired (proving the probe rethrew rather than swallowing).
-      expect(logged).toMatch(/deriveCircle: remote-map resolution failed/);
+      expect(logged).toMatch(/circle resolution failed/);
     } finally {
       console.error = origError;
     }
@@ -483,12 +475,7 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
     const repo = makeRepo("git@github.com:acme/obs-only.git", "obs-only");
 
     // Discover the folder-hash slug (same trick as Class B: remove origin, derive, restore).
-    const slug = (() => {
-      execFileSync("git", ["remote", "remove", "origin"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      const s = deriveCircle(repo);
-      execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/obs-only.git"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      return s;
-    })();
+    const slug = coreDeriveCircle(repo);
     expect(slug).toMatch(/-[0-9a-f]{8}$/);
 
     // Initialize the engine so both `concepts` and `observations` tables are created.
@@ -523,7 +510,7 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
     // So the backward-compat guarantee is: the engine's resolveCircle still honors circle_aliases.
     // Verify that directly with a real MonetCore.
     const repo = makeRepo(null, "compat");
-    const slug = deriveCircle(repo); // folder-hash, e.g. compat-<hash>
+    const slug = coreDeriveCircle(repo); // folder-hash, e.g. compat-<hash>
     expect(slug).toMatch(/-[0-9a-f]{8}$/);
 
     // Plant a circle_aliases row in the engine's table (the engine creates it on first open).
@@ -546,15 +533,7 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
     // repo-name, so existing memory isn't orphaned. Class A persists the mapping.
     const repo = makeRepo("git@github.com:acme/legacy.git", "legacy");
     // First, capture the folder-hash slug the engine would produce for this path.
-    const slug = (() => {
-      // Temporarily make the repo look remote-less so the folder fallback runs, to discover
-      // the slug. We do this by reading what deriveFolderCircle produces via the no-origin
-      // branch: remove the origin temporarily.
-      execFileSync("git", ["remote", "remove", "origin"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      const s = deriveCircle(repo);
-      execFileSync("git", ["remote", "add", "origin", "git@github.com:acme/legacy.git"], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
-      return s;
-    })();
+    const slug = coreDeriveCircle(repo);
     expect(slug).toMatch(/-[0-9a-f]{8}$/);
 
     // Plant a circle_aliases row slug → "legacy-friendly" (simulating existing memory).
@@ -562,6 +541,10 @@ describe("deriveCircle — backward-compat (anti-orphan)", () => {
     core.close();
     const db = openStore();
     db.prepare(`INSERT OR REPLACE INTO circle_aliases (from_name, to_name, status) VALUES (?, ?, 'active')`).run(slug, "legacy-friendly");
+    // …and memory under the friendly name: a legacy name is kept only when it already holds memory.
+    db.prepare(
+      `INSERT INTO concepts (id, slug, title, body, kind, status, circle, embedding, support_count) VALUES (?, ?, ?, ?, 'fact', 'active', ?, '', 1)`,
+    ).run("c-legacy-1", "legacy-fact", "legacy fact", "a durable legacy fact", "legacy-friendly");
     db.close();
 
     // Now deriveCircle with the remote present. It should follow the alias → "legacy-friendly",
@@ -583,6 +566,10 @@ describe("deriveCircle — end-to-end with the engine (invariants)", () => {
     // The whole point: the string deriveCircle returns, passed as defaultCircle, must be the
     // circle the engine actually writes to.
     const repo = makeRepo("git@github.com:acme/widgets.git", "e2e");
+    const seed = openStore();
+    seed.exec(`CREATE TABLE IF NOT EXISTS remote_circle_map (remote_url TEXT PRIMARY KEY, circle TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000))`);
+    seed.prepare(`INSERT INTO remote_circle_map (remote_url, circle) VALUES (?, ?)`).run("github.com/acme/widgets", "github.com-acme-widgets");
+    seed.close();
     const circle = deriveCircle(repo);
     expect(circle).toBe("github.com-acme-widgets");
 
@@ -591,7 +578,7 @@ describe("deriveCircle — end-to-end with the engine (invariants)", () => {
       scopeContext: repo,
     });
     await core.store("a durable acme-widgets fact");
-    const stats = core.stats(circle);
+    const stats = core.stats(circle!);
     expect(stats.circle).toBe("github.com-acme-widgets");
     expect(stats.observations).toBeGreaterThanOrEqual(1);
     core.close();
@@ -599,10 +586,13 @@ describe("deriveCircle — end-to-end with the engine (invariants)", () => {
 
   it("scopeContext ≠ defaultCircle (invariant 1): the engine never derives circle from the folder", () => {
     const repo = makeRepo("git@github.com:acme/fixtures.git", "sc");
-    const circle = deriveCircle(repo);
-    expect(circle).toBe("github.com-acme-fixtures"); // from remote, NOT the folder slug
-    // The folder-hash for this temp path would be sc-<hash>; confirm we did NOT return that.
-    expect(circle).not.toMatch(/-[0-9a-f]{8}$/);
+    const { circle, location } = resolveSessionCircle(repo);
+    // No membership: unassigned — the folder slug is NOT used as a fallback.
+    expect(circle).toBeNull();
+    const core = new MonetCore(":memory:", { defaultCircle: circle, circleLocation: location, scopeContext: repo });
+    expect(core.getDefaultCircle()).toBe(UNASSIGNED_CIRCLE);
+    expect(core.isUnassigned()).toBe(true);
+    core.close();
   });
 });
 
@@ -724,11 +714,11 @@ describe("deriveCallerId / deriveProjectId — source-authorization context", ()
     // on the way past: `journal_mode = WAL` rewrites the main file's header bytes and creates
     // `-wal`/`-shm`, and the map table DDL writes a schema object — after which the engine refused
     // the store anyway. The store must be judged before anyone opens it for writing, so the map
-    // resolution degrades to the same folder-hash fallback it uses for any other store failure, and
-    // the bytes, the sidecar set, and the version all stay exactly as the newer Monet left them.
+    // resolution degrades to unassigned as it does for any other store failure, and the bytes, the
+    // sidecar set, and the version all stay exactly as the newer Monet left them.
     const derived = deriveCircle(repo);
 
-    expect(derived).toBe(coreDeriveCircle(repo));
+    expect(derived).toBeNull();
     expect(readFileSync(storePath).equals(bytesBefore)).toBe(true);
     expect(readdirSync(tmpStorage).sort()).toEqual(filesBefore);
     expect(() => new MonetCore(storePath)).toThrow(
@@ -756,12 +746,12 @@ describe("deriveCallerId / deriveProjectId — source-authorization context", ()
     logged.mockRestore();
     expect(storePeek.calls).toBeGreaterThan(0);
     expect(messages.some((m) => m.includes(storeSchemaCeilingError(MONET_SCHEMA_VERSION + 1).message))).toBe(true);
-    expect(derived).toBe(coreDeriveCircle(repo));
+    expect(derived).toBeNull();
     expect(readFileSync(storePath).equals(bytesBefore)).toBe(true);
     expect(readdirSync(tmpStorage).sort()).toEqual(filesBefore);
   });
 
-  it("treats a zero-length store as the fresh store SQLite does, keeping the remote-derived circle (#156 residual, review round 2 P1)", () => {
+  it("treats a zero-length store as the fresh store SQLite does, opening it rather than refusing (#156 residual, review round 2 P1)", () => {
     const repo = makeRepo("git@github.com:acme/fresh-store.git", "fresh-store");
     const storePath = join(tmpStorage, "monet.db");
     // A zero-length file is NOT an unreadable store: SQLite opens it as an EMPTY database, so the
@@ -773,11 +763,14 @@ describe("deriveCallerId / deriveProjectId — source-authorization context", ()
     writeFileSync(storePath, Buffer.alloc(0));
     expect(readStoredSchemaVersion(storePath)).toBe(0);
 
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     const derived = deriveCircle(repo);
+    const failures = logged.mock.calls.filter(([m]) => String(m).includes("circle resolution failed"));
+    logged.mockRestore();
 
-    // The remote-derived name, not the folder-hash fallback (`-<8 hex>`).
-    expect(derived).toBe("github.com-acme-fresh-store");
-    expect(derived).not.toMatch(/-[0-9a-f]{8}$/);
+    // Resolved normally (no membership → unassigned), not through the failure path.
+    expect(derived).toBeNull();
+    expect(failures).toHaveLength(0);
     // …and the map open really did run: SQLite wrote a real store header where the zero-length file
     // was. That write is the one the round-2 refusal suppressed on a store the engine creates anyway.
     expect(readFileSync(storePath).byteLength).toBeGreaterThan(0);
@@ -796,7 +789,7 @@ describe("deriveCallerId / deriveProjectId — source-authorization context", ()
 
     const derived = deriveCircle(repo);
 
-    expect(derived).toMatch(/-[0-9a-f]{8}$/);
+    expect(derived).toBeNull();
     expect(readFileSync(storePath).equals(bytesBefore)).toBe(true);
     expect(readdirSync(tmpStorage).sort()).toEqual(filesBefore);
   });

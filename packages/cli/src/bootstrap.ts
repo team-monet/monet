@@ -9,11 +9,15 @@ import {
   instantiateEmbedderForPin,
   type EmbeddingProvider,
   type ModelHost,
+  type CircleLocation,
 } from "@team-monet/core";
 
 export interface ServedCoreOptions {
   scopeContext: string;
-  defaultCircle: string;
+  /** Null: the location belongs to no project yet (reads serve, writes are refused until it joins one). */
+  defaultCircle: string | null;
+  /** Where the session runs; what `memory_circle_manage` join/create record as a member. */
+  circleLocation?: CircleLocation;
   /**
    * Where the governed-moment spool is appended — the append-only record every writer can reach,
    * including one that opens no store at all.
