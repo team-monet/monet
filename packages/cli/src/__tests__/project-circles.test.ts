@@ -288,6 +288,22 @@ describe("resolveSessionCircle", () => {
       check.close();
     });
 
+    it("an explicit join of a folder the legacy step recorded makes it claim the folders beneath", () => {
+      const { parent, bare } = plantTree();
+      const first = resolveSessionCircle(parent);
+      expect(first.circle).toBe("hq");
+      const check = new Database(join(storage, "monet.db"));
+      const explicitOf = () => (check.prepare(`SELECT explicit FROM folder_circle_map WHERE folder_path = ?`).get(parent) as { explicit: number }).explicit;
+      expect(explicitOf()).toBe(0);
+      expect(resolveSessionCircle(bare).circle).toBeNull();
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.joinCircle("hq", { create: false });
+      engine.close();
+      expect(explicitOf()).toBe(1);
+      check.close();
+      expect(resolveSessionCircle(bare).circle).toBe("hq");
+    });
+
     it("removing then joining again makes the join stick", () => {
       const { parent, bare } = plantTree();
       const first = resolveSessionCircle(parent);
