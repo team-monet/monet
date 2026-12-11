@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import Database from "better-sqlite3";
-import { MonetCore, deriveCircle as coreDeriveCircle } from "@team-monet/core";
+import { MonetCore, deriveCircle as coreDeriveCircle, UNASSIGNED_CIRCLE } from "@team-monet/core";
 import { resolveSessionCircle } from "../circle";
 
 let root: string;
@@ -83,13 +83,16 @@ describe("resolveSessionCircle", () => {
     expect(resolveSessionCircle(worktree).circle).toBe("acme");
   });
 
-  it("a registered non-git parent folder claims itself, its subfolders and unmapped repos inside it", () => {
+  it("an explicitly joined non-git parent folder claims itself, its subfolders and unmapped repos inside it", () => {
     const parent = join(root, "code", "monet");
     const inner = makeRepo(join(parent, "monet"), "git@github.com:acme/monet.git");
     mkdirSync(join(parent, "notes", "deep"), { recursive: true });
     const db = store();
-    db.prepare(`INSERT INTO folder_circle_map (folder_path, circle) VALUES (?, ?)`).run(parent, "monet-hq");
+    plantConcept(db, "monet-hq");
     db.close();
+    const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: null, circleLocation: resolveSessionCircle(parent).location });
+    engine.joinCircle("monet-hq", { create: false });
+    engine.close();
 
     expect(resolveSessionCircle(parent).circle).toBe("monet-hq");
     expect(resolveSessionCircle(join(parent, "notes", "deep")).circle).toBe("monet-hq");
@@ -180,10 +183,96 @@ describe("resolveSessionCircle", () => {
 
     expect(resolveSessionCircle(folder).circle).toBe("notes");
     const check = new Database(join(storage, "monet.db"));
-    expect(check.prepare(`SELECT folder_path, circle FROM folder_circle_map`).all()).toEqual([{ folder_path: folder, circle: "notes" }]);
+    expect(check.prepare(`SELECT folder_path, circle, explicit FROM folder_circle_map`).all()).toEqual([{ folder_path: folder, circle: "notes", explicit: 0 }]);
     check.close();
+    // Recorded on its own, the member covers only that folder: a subfolder (which had its own,
+    // empty, legacy circle before) is unassigned rather than silently moved into `notes`.
     mkdirSync(join(folder, "sub"));
-    expect(resolveSessionCircle(join(folder, "sub")).circle).toBe("notes");
+    expect(resolveSessionCircle(join(folder, "sub")).circle).toBeNull();
+  });
+
+  describe("a parent folder whose legacy circle holds memory, with child repos beneath it", () => {
+    // The shape that broke: `code`'s legacy slug is aliased to a project, a child repo has a legacy
+    // circle of its own, another child has none.
+    function plantTree(): { parent: string; child: string; bare: string } {
+      const parent = join(root, "code");
+      const child = makeRepo(join(parent, "materials"), null);
+      const bare = join(parent, "scratch");
+      mkdirSync(bare, { recursive: true });
+      const db = store();
+      db.prepare(`INSERT INTO circle_aliases (from_name, to_name, status) VALUES (?, ?, 'active')`).run(coreDeriveCircle(parent), "hq");
+      plantConcept(db, "hq");
+      plantConcept(db, coreDeriveCircle(child));
+      db.close();
+      return { parent, child, bare };
+    }
+
+    it("the child keeps its own legacy circle when the parent starts first", () => {
+      const { parent, child, bare } = plantTree();
+      expect(resolveSessionCircle(parent).circle).toBe("hq");
+      expect(resolveSessionCircle(child).circle).toBe(coreDeriveCircle(child));
+      expect(resolveSessionCircle(join(child, "src")).circle).toBe(coreDeriveCircle(child));
+      // A child with no legacy circle of its own is unassigned, not silently put in the parent's.
+      expect(resolveSessionCircle(bare).circle).toBeNull();
+      expect(resolveSessionCircle(parent).circle).toBe("hq");
+    });
+
+    it("the child keeps its own legacy circle when the child starts first", () => {
+      const { parent, child, bare } = plantTree();
+      expect(resolveSessionCircle(child).circle).toBe(coreDeriveCircle(child));
+      expect(resolveSessionCircle(parent).circle).toBe("hq");
+      expect(resolveSessionCircle(child).circle).toBe(coreDeriveCircle(child));
+      expect(resolveSessionCircle(bare).circle).toBeNull();
+    });
+
+    it("a member the user removed is not recorded again on the next start", () => {
+      const { parent } = plantTree();
+      const first = resolveSessionCircle(parent);
+      expect(first.circle).toBe("hq");
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      expect(engine.removeCircleMember(parent)).toEqual({ kind: "folder", member: parent, circle: "hq" });
+      engine.close();
+      const again = resolveSessionCircle(parent);
+      expect(again.circle).toBeNull();
+      const check = new Database(join(storage, "monet.db"));
+      expect(check.prepare(`SELECT COUNT(*) AS n FROM folder_circle_map WHERE folder_path = ?`).get(parent)).toEqual({ n: 0 });
+      check.close();
+    });
+
+    it("a removed remote member is not recorded again either", () => {
+      const repo = makeRepo(join(root, "code", "tool"), "https://github.com/acme/tool");
+      const db = store();
+      plantConcept(db, "github.com-acme-tool");
+      db.close();
+      const first = resolveSessionCircle(repo);
+      expect(first.circle).toBe("github.com-acme-tool");
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.removeCircleMember("github.com/acme/tool");
+      engine.close();
+      expect(resolveSessionCircle(repo).circle).toBeNull();
+    });
+
+    it("an explicit join of the parent folder claims the children beneath it", () => {
+      const { parent, bare } = plantTree();
+      const first = resolveSessionCircle(parent);
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.joinCircle("hq", { create: false });
+      engine.close();
+      expect(resolveSessionCircle(bare).circle).toBe("hq");
+      const other = makeRepo(join(parent, "other"), null);
+      expect(resolveSessionCircle(other).circle).toBe("hq");
+    });
+
+    it("removing then joining again makes the join stick", () => {
+      const { parent, bare } = plantTree();
+      const first = resolveSessionCircle(parent);
+      const engine = new MonetCore(join(storage, "monet.db"), { defaultCircle: first.circle, circleLocation: first.location });
+      engine.removeCircleMember(parent);
+      engine.joinCircle("hq", { create: false });
+      engine.close();
+      expect(resolveSessionCircle(parent).circle).toBe("hq");
+      expect(resolveSessionCircle(bare).circle).toBe("hq");
+    });
   });
 
   it("a legacy remote-derived circle that holds memory is kept and its remote recorded", () => {
@@ -195,6 +284,18 @@ describe("resolveSessionCircle", () => {
     const check = new Database(join(storage, "monet.db"));
     expect(check.prepare(`SELECT circle FROM remote_circle_map WHERE remote_url = ?`).get("github.com/acme/tool")).toEqual({ circle: "github.com-acme-tool" });
     check.close();
+  });
+
+  it("MONET_CIRCLE naming the unassigned placeholder is refused when the session opens", () => {
+    const dir = join(root, "anywhere");
+    mkdirSync(dir);
+    process.env.MONET_CIRCLE = UNASSIGNED_CIRCLE;
+    try {
+      const { circle } = resolveSessionCircle(dir);
+      expect(() => new MonetCore(join(storage, "monet.db"), { defaultCircle: circle })).toThrow(/reserved placeholder/);
+    } finally {
+      delete process.env.MONET_CIRCLE;
+    }
   });
 
   it("join once, and the next start resolves without asking", () => {

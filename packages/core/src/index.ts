@@ -241,7 +241,7 @@ export { createMonetCoreMcpServer } from "./mcp-server";
 export { CIRCLE_NAME_MAX_CHARS } from "./mcp-server";
 export type { CreateMonetCoreMcpServerOptions } from "./mcp-server";
 export { deriveCircle } from "./circle";
-export { CIRCLE_MEMBER_SCHEMA_SQL, UNASSIGNED_CIRCLE, isBroadFolder, nearestFolderMember } from "./circle-members";
+export { ensureCircleMemberSchema, UNASSIGNED_CIRCLE, isBroadFolder, nearestFolderMember, type FolderMemberRow } from "./circle-members";
 export type { CircleLocation, CircleMember, CircleMemberKind } from "./circle-members";
 
 /** The startup failure record (#13) — a server that dies before the transport connects has no

@@ -4,8 +4,8 @@ import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
-  CIRCLE_MEMBER_SCHEMA_SQL,
   deriveCircle as deriveFolderCircle,
+  ensureCircleMemberSchema,
   isBroadFolder,
   MONET_SCHEMA_VERSION,
   nearestFolderMember,
@@ -13,6 +13,7 @@ import {
   storeSchemaCeilingError,
   UNASSIGNED_CIRCLE,
   type CircleLocation,
+  type FolderMemberRow,
 } from "@team-monet/core";
 import { getDbPath } from "./db/index.js";
 import { canonicalRemoteKey, defaultNameFromRemote, getOriginRemote } from "./remote-circle.js";
@@ -54,8 +55,11 @@ export { canonicalRemoteKey, defaultNameFromRemote };
  * under the name the previous derivation gave it: the folder-hash slug, or for a repo also the
  * remote-derived name, each followed through `circle_aliases` to a friendly name. When such a
  * name already holds memory (concepts or observations), resolution keeps it and records this
- * location as a member, so the mapping is explicit from then on and no memory is orphaned. A name
- * that holds nothing is never used, and a remote-less `/` or home directory never takes this step:
+ * location as a member, so the mapping is explicit from then on and no memory is orphaned. A folder
+ * recorded this way covers only itself, never the folders beneath it: the step judged one folder's
+ * legacy circle, and the folders beneath had legacy circles of their own (or none) before the
+ * upgrade. A name that holds nothing is never used, a location whose member the user removed is
+ * never recorded again by this step, and a remote-less `/` or home directory never takes it:
  * sessions land there by accident, and their legacy circles collected unrelated projects. Every
  * other location is unassigned until the user says which project it belongs to.
  *
@@ -82,13 +86,15 @@ export function deriveCircle(projectDir: string): string | null {
  *   1. `MONET_CIRCLE` env override (explicit force; mirrors the engine's mcp-cli escape hatch).
  *   2. The repo's `origin` remote is a member. Stable across machines, paths, subfolders and
  *      worktrees, since all of them share the remote.
- *   3. The nearest registered folder that contains the project dir (longest prefix). This is what
- *      lets a non-git parent folder holding several repos, and anything beneath it, be one project.
+ *   3. The nearest registered folder that matches (longest path). A folder the user created or
+ *      joined claims the project dir and everything beneath it — what lets a non-git parent folder
+ *      holding several repos be one project; a folder step 4 recorded matches only itself.
  *   4. BACKWARD COMPATIBILITY / ANTI-ORPHAN: the name the previous derivation would have produced
  *      (the folder-hash slug or the remote-derived name, each followed through `circle_aliases`)
  *      already holds memory → use it, and record this location as a member so the mapping is
  *      explicit from then on. Skipped for a remote-less `/` or home directory: those are where
- *      sessions land by accident, and their legacy circles collected unrelated projects.
+ *      sessions land by accident, and their legacy circles collected unrelated projects. Skipped
+ *      too where the user removed this location's member: removal must stick.
  *   5. Otherwise the session is UNASSIGNED (null). Nothing is minted: the engine serves reads,
  *      refuses writes, and offers `candidates` so the agent can ask the user which project this is.
  *
@@ -147,12 +153,13 @@ export function resolveSessionCircle(projectDir: string): SessionCircle {
       if (mapped) return { circle: mapped, location };
     }
 
-    // 3. Folder member, longest prefix.
-    const byFolder = nearestFolderMember(readFolders(raw), dir, home);
+    // 3. Folder member: an explicit one by longest prefix, a recorded one only at its own folder.
+    const byFolder = nearestFolderMember(readFolders(raw), dir, home, location.folder);
     if (byFolder) return { circle: byFolder.circle, location };
 
     // 4. A legacy name that already holds memory: keep it, and make the membership explicit.
-    if (remote || !isBroadFolder(location.folder, home)) {
+    const removed = remote ? wasRemoved(raw, "remote", remote) : wasRemoved(raw, "folder", location.folder);
+    if (!removed && (remote || !isBroadFolder(location.folder, home))) {
       const legacyNames = remote ? [deriveFolderCircle(projectDir), defaultNameFromRemote(remoteUrl)] : [deriveFolderCircle(projectDir)];
       for (const name of legacyNames) {
         const circle = resolveAlias(raw, name) ?? name;
@@ -382,7 +389,7 @@ function openMapStore(storeDir: string): Database.Database {
     db.pragma("busy_timeout = 5000");
     // The member tables (circle-members.ts in @team-monet/core). This open runs before the engine
     // has created them on a fresh store; the engine runs the same idempotent DDL.
-    db.exec(CIRCLE_MEMBER_SCHEMA_SQL);
+    ensureCircleMemberSchema(db);
     return db;
   } catch (err) {
     // deriveCircle only closes a connection this function handed back.
@@ -417,15 +424,21 @@ function writeMap(db: Database.Database, key: string, circle: string): void {
   ).run(key, circle);
 }
 
-function readFolders(db: Database.Database): Array<{ folder_path: string; circle: string }> {
-  return db.prepare(`SELECT folder_path, circle FROM folder_circle_map`).all() as Array<{ folder_path: string; circle: string }>;
+function readFolders(db: Database.Database): FolderMemberRow[] {
+  return db.prepare(`SELECT folder_path, circle, explicit FROM folder_circle_map`).all() as FolderMemberRow[];
 }
 
+/** Record a folder the backward-compatibility step kept: `explicit` stays 0, so it covers only itself. */
 function writeFolder(db: Database.Database, folder: string, circle: string): void {
   db.prepare(
     `INSERT INTO folder_circle_map (folder_path, circle) VALUES (?, ?)
      ON CONFLICT(folder_path) DO UPDATE SET circle = excluded.circle`,
   ).run(folder, circle);
+}
+
+/** Did the user remove this member? Then the backward-compatibility step leaves the location alone. */
+function wasRemoved(db: Database.Database, kind: "remote" | "folder", member: string): boolean {
+  return db.prepare(`SELECT 1 FROM circle_member_removals WHERE kind = ? AND member = ?`).get(kind, member) !== undefined;
 }
 
 /**

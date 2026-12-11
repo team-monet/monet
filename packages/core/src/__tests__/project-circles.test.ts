@@ -267,20 +267,109 @@ describe("memory_circle_manage project actions", () => {
 
 describe("nearestFolderMember", () => {
   const rows = [
-    { folder_path: "/work", circle: "work" },
-    { folder_path: "/work/monet", circle: "monet" },
-    { folder_path: "/", circle: "root" },
-    { folder_path: "/home/me", circle: "personal" },
+    { folder_path: "/work", circle: "work", explicit: 1 },
+    { folder_path: "/work/monet", circle: "monet", explicit: 1 },
+    { folder_path: "/", circle: "root", explicit: 1 },
+    { folder_path: "/home/me", circle: "personal", explicit: 1 },
   ];
+  const at = (dir: string, folder = dir) => nearestFolderMember(rows, dir, "/home/me", folder)?.circle ?? null;
   it("longest containing prefix wins; sibling prefixes do not match", () => {
-    expect(nearestFolderMember(rows, "/work/monet/monet/src", "/home/me")?.circle).toBe("monet");
-    expect(nearestFolderMember(rows, "/work/other", "/home/me")?.circle).toBe("work");
-    expect(nearestFolderMember(rows, "/work/monet-site", "/home/me")?.circle).toBe("work");
+    expect(at("/work/monet/monet/src")).toBe("monet");
+    expect(at("/work/other")).toBe("work");
+    expect(at("/work/monet-site")).toBe("work");
   });
   it("root and home match only themselves", () => {
-    expect(nearestFolderMember(rows, "/", "/home/me")?.circle).toBe("root");
-    expect(nearestFolderMember(rows, "/tmp/x", "/home/me")).toBeNull();
-    expect(nearestFolderMember(rows, "/home/me", "/home/me")?.circle).toBe("personal");
-    expect(nearestFolderMember(rows, "/home/me/code", "/home/me")).toBeNull();
+    expect(at("/")).toBe("root");
+    expect(at("/tmp/x")).toBeNull();
+    expect(at("/home/me")).toBe("personal");
+    expect(at("/home/me/code")).toBeNull();
+  });
+  it("a recorded (non-explicit) folder matches only its own location folder, never what lies beneath", () => {
+    const recorded = [{ folder_path: "/code", circle: "hq", explicit: 0 }];
+    expect(nearestFolderMember(recorded, "/code", "/home/me", "/code")?.circle).toBe("hq");
+    expect(nearestFolderMember(recorded, "/code/materials", "/home/me", "/code/materials")).toBeNull();
+    // A session in a subfolder of the recorded location (a git top level) still matches it.
+    expect(nearestFolderMember(recorded, "/code/src", "/home/me", "/code")?.circle).toBe("hq");
+  });
+});
+
+describe("membership record", () => {
+  it("join marks a folder explicit; remove records the removal; a later create or join there clears it", () => {
+    const path = dbPath();
+    const c = core(path, null, { remote: null, folder: "/work/notes" });
+    c.joinCircle("notes", { create: true });
+    const db = new Database(path);
+    expect(db.prepare(`SELECT folder_path, circle, explicit FROM folder_circle_map`).all()).toEqual([{ folder_path: "/work/notes", circle: "notes", explicit: 1 }]);
+    c.removeCircleMember("/work/notes");
+    expect(db.prepare(`SELECT kind, member FROM circle_member_removals`).all()).toEqual([{ kind: "folder", member: "/work/notes" }]);
+    c.joinCircle("notes2", { create: true });
+    expect(db.prepare(`SELECT COUNT(*) AS n FROM circle_member_removals`).get()).toEqual({ n: 0 });
+    db.close();
+    c.close();
+  });
+
+  it("a folder table created before the explicit column gains it, and its rows read as not explicit", () => {
+    const path = dbPath();
+    const db = new Database(path);
+    db.exec(`CREATE TABLE folder_circle_map (folder_path TEXT PRIMARY KEY, circle TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000))`);
+    db.prepare(`INSERT INTO folder_circle_map (folder_path, circle) VALUES (?, ?)`).run("/code", "hq");
+    db.close();
+    core(path, "seed").close();
+    const check = new Database(path);
+    expect(check.prepare(`SELECT folder_path, circle, explicit FROM folder_circle_map`).all()).toEqual([{ folder_path: "/code", circle: "hq", explicit: 0 }]);
+    check.close();
+  });
+});
+
+describe("the unassigned placeholder is never a circle", () => {
+  const reserved = /reserved placeholder/;
+  it("refuses it as a default circle (defaultCircle / MONET_CIRCLE)", () => {
+    expect(() => core(dbPath(), UNASSIGNED_CIRCLE)).toThrow(reserved);
+  });
+
+  it("refuses rename and merge into or out of it, archive, and reassign into it", async () => {
+    const c = core(dbPath(), "acme");
+    const id = (await c.store("acme exists")).conceptId!;
+    expect(() => c.renameCircle("acme", UNASSIGNED_CIRCLE)).toThrow(reserved);
+    expect(() => c.renameCircle(UNASSIGNED_CIRCLE, "acme2")).toThrow(reserved);
+    await expect(c.mergeCircle("acme", UNASSIGNED_CIRCLE)).rejects.toThrow(reserved);
+    await expect(c.mergeCircle(UNASSIGNED_CIRCLE, "acme")).rejects.toThrow(reserved);
+    expect(() => c.archiveCircle(UNASSIGNED_CIRCLE)).toThrow(reserved);
+    expect(() => c.reassignCircle(id, UNASSIGNED_CIRCLE)).toThrow(reserved);
+    expect(conceptCount(c, UNASSIGNED_CIRCLE)).toBe(0);
+    c.close();
+  });
+
+  it("refuses it as an explicit write target, even for a host that passes no location", async () => {
+    const c = core(dbPath(), "acme");
+    await expect(c.store("into the placeholder", { circle: UNASSIGNED_CIRCLE })).rejects.toThrow(reserved);
+    await expect(c.captureFind("a find", { circle: UNASSIGNED_CIRCLE })).rejects.toThrow(reserved);
+    expect(conceptCount(c, UNASSIGNED_CIRCLE)).toBe(0);
+    c.close();
+  });
+
+  it("refuses it as a create or join target and as an explicit circle over MCP", async () => {
+    const path = dbPath();
+    const seed = core(path, "acme");
+    await seed.store("acme exists");
+    seed.close();
+    const c = core(path, "acme", repoLocation);
+    const { call, cleanup } = await pair(c);
+    try {
+      for (const action of ["create", "join"]) {
+        const r = await call("memory_circle_manage", { action, circle: UNASSIGNED_CIRCLE });
+        expect(r.isError).toBe(true);
+      }
+      const rename = await call("memory_circle_manage", { action: "rename", circle: "acme", to: UNASSIGNED_CIRCLE });
+      expect(rename.isError).toBe(true);
+      expect(JSON.stringify(rename.body)).toMatch(reserved);
+      const merge = await call("memory_circle_manage", { action: "merge", circle: "acme", to: UNASSIGNED_CIRCLE });
+      expect(merge.isError).toBe(true);
+      const store = await call("memory_store", { content: "into the placeholder", circle: UNASSIGNED_CIRCLE });
+      expect(store.isError).toBe(true);
+      expect(conceptCount(c, UNASSIGNED_CIRCLE)).toBe(0);
+    } finally {
+      await cleanup();
+    }
   });
 });

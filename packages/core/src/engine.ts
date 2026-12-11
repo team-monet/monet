@@ -35,7 +35,7 @@ import type { MomentConformance, MomentCounts } from "./moment-ledger";
 import type { MomentRun } from "./moment-spool";
 import { hasCoveringSkeletonSurface, inspectSkeletonMirrors } from "./skeleton-mirror";
 import { MONET_SCHEMA_VERSION } from "./schema-version";
-import { CIRCLE_MEMBER_SCHEMA_SQL, UNASSIGNED_CIRCLE, type CircleLocation, type CircleMember } from "./circle-members";
+import { assertNotUnassignedCircle, ensureCircleMemberSchema, UNASSIGNED_CIRCLE, type CircleLocation, type CircleMember } from "./circle-members";
 import {
   EmbeddingProvider,
   HashingEmbeddingProvider,
@@ -3032,6 +3032,9 @@ export class MonetCore {
           `never a circle a store or concept lives in.`,
       );
     }
+    // The unassigned placeholder is what a null default becomes; named outright (MONET_CIRCLE or an
+    // explicit defaultCircle) it would make a real circle out of what every unassigned session reads.
+    if (typeof opts.defaultCircle === "string") assertNotUnassignedCircle(opts.defaultCircle, "a default circle (defaultCircle / MONET_CIRCLE)");
     this.unassigned = opts.defaultCircle === null;
     this.defaultCircle = opts.defaultCircle === null ? UNASSIGNED_CIRCLE : (opts.defaultCircle ?? "default");
     this.circleLocation = opts.circleLocation ?? null;
@@ -4071,7 +4074,7 @@ export class MonetCore {
       );
       CREATE INDEX IF NOT EXISTS idx_ca_to ON circle_aliases(to_name);
     `);
-    this.db.exec(CIRCLE_MEMBER_SCHEMA_SQL);
+    ensureCircleMemberSchema(this.db);
     // upsertEdge() is v8 component-backed and graph migration may invoke it before the v8 sentinel
     // block below, so materialize the legacy base column before any graph backfill runs.
     const earlyEdgeCols = this.db.prepare(`PRAGMA table_info(memory_edge)`).all() as Array<{ name: string }>;
@@ -5200,6 +5203,7 @@ export class MonetCore {
           `circle, or pass circle: '${BREADTH_CIRCLE}' to memory_declare for global reach.`,
       );
     }
+    assertNotUnassignedCircle(circle, "a concept's circle");
     const receiptExpectation: OperationReceiptExpectation = { domain: "native" };
 
     // Idempotency is checked before validation, embedding, matching, session creation, or any
@@ -6177,6 +6181,7 @@ export class MonetCore {
           `Save it at an ordinary circle.`,
       );
     }
+    assertNotUnassignedCircle(circle, "a workstream's circle");
     // The MCP boundary is `.strict()`, but a direct package caller reaches this method with no Zod
     // in between (Codex on PR #152). Every one of these fields is silently ignored by the merge, so
     // without this the caller gets a successful save that wrote nothing — the same silent loss the
@@ -6498,6 +6503,7 @@ export class MonetCore {
         `an inbox may not live in circle '${BREADTH_CIRCLE}': that is the reserved global-breadth marker, not a concept circle.`,
       );
     }
+    assertNotUnassignedCircle(circle, "an inbox's circle");
     if (text.length === 0) throw new Error("captureFind text must not be empty");
     const slug = workstreamInboxSlug(circle);
     const sessionId = this.ensureSession();
@@ -8358,7 +8364,9 @@ export class MonetCore {
    * Make this session's location a member of `circle`: its repo remote when it has one, else its
    * folder. `create` requires the name to be new; otherwise the circle must already exist. A
    * location that was a member elsewhere moves. The session itself moves to the circle at once, so
-   * the write that prompted the question can be retried without a restart.
+   * the write that prompted the question can be retried without a restart. This is the user's own
+   * decision, so a folder recorded here claims the folders beneath it (`explicit`), and an earlier
+   * removal of this member is cleared.
    */
   joinCircle(circle: string, opts: { create: boolean }): { circle: string; member: CircleMember; previous: string | null } {
     const location = this.circleLocation;
@@ -8377,9 +8385,17 @@ export class MonetCore {
       const table = member.kind === "remote" ? "remote_circle_map" : "folder_circle_map";
       const key = member.kind === "remote" ? "remote_url" : "folder_path";
       const prior = this.db.prepare(`SELECT circle FROM ${table} WHERE ${key} = ?`).get(member.member) as { circle: string } | undefined;
-      this.db.prepare(
-        `INSERT INTO ${table} (${key}, circle) VALUES (?, ?) ON CONFLICT(${key}) DO UPDATE SET circle = excluded.circle`,
-      ).run(member.member, target);
+      if (member.kind === "remote") {
+        this.db.prepare(
+          `INSERT INTO remote_circle_map (remote_url, circle) VALUES (?, ?) ON CONFLICT(remote_url) DO UPDATE SET circle = excluded.circle`,
+        ).run(member.member, target);
+      } else {
+        this.db.prepare(
+          `INSERT INTO folder_circle_map (folder_path, circle, explicit) VALUES (?, ?, 1)
+           ON CONFLICT(folder_path) DO UPDATE SET circle = excluded.circle, explicit = 1`,
+        ).run(member.member, target);
+      }
+      this.db.prepare(`DELETE FROM circle_member_removals WHERE kind = ? AND member = ?`).run(member.kind, member.member);
       return prior?.circle ?? null;
     })();
     this.defaultCircle = target;
@@ -8387,12 +8403,19 @@ export class MonetCore {
     return { circle: target, member, previous };
   }
 
-  /** Remove a member (a remote key or folder path exactly as listed). Null when it was not one. */
+  /**
+   * Remove a member (a remote key or folder path exactly as listed). Null when it was not one. The
+   * removal is recorded, so the host's backward-compatibility step does not record the same location
+   * again on the next start: that location is unassigned until the user creates or joins there.
+   */
   removeCircleMember(member: string): CircleMember | null {
     for (const [kind, table, key] of [["remote", "remote_circle_map", "remote_url"], ["folder", "folder_circle_map", "folder_path"]] as const) {
       const row = this.db.prepare(`SELECT circle FROM ${table} WHERE ${key} = ?`).get(member) as { circle: string } | undefined;
       if (row !== undefined) {
-        this.db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(member);
+        this.db.immediateTransaction((): void => {
+          this.db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(member);
+          this.db.prepare(`INSERT OR IGNORE INTO circle_member_removals (kind, member) VALUES (?, ?)`).run(kind, member);
+        })();
         return { kind, member, circle: row.circle };
       }
     }
@@ -8467,6 +8490,7 @@ export class MonetCore {
           `global-breadth marker for member delivery, not a circle a concept lives in.`,
       );
     }
+    assertNotUnassignedCircle(toCircle, "a reassign destination");
     const fromCircle = src.circle;
     const resolvedTo = this.resolveCircle(toCircle);
     if (fromCircle === resolvedTo) {
@@ -16320,6 +16344,10 @@ export class MonetCore {
             `for member delivery, never a circle a concept lives in or a rename can target.`,
         );
       }
+      // The unassigned placeholder likewise: as a rename target it would become a circle every
+      // unassigned session reads, and as a source its alias would redirect them all.
+      assertNotUnassignedCircle(from, "renamed");
+      assertNotUnassignedCircle(to, "a rename target");
       if (from === to) return { from, to, action: "noop", conceptsUpdated: 0, observationsUpdated: 0, edgesUpdated: 0, entitiesUpdated: 0 };
       this.assertSameSharingScope(from, to);
       if (this.db.prepare(`SELECT 1 FROM concepts WHERE circle = ? AND status = 'retired' LIMIT 1`).get(from)) {
@@ -17094,6 +17122,8 @@ export class MonetCore {
               `for member delivery, never a circle a concept lives in or a merge can target.`,
           );
         }
+        assertNotUnassignedCircle(from, "merged");
+        assertNotUnassignedCircle(into, "a merge target");
         // SELF-MERGE IS A NO-OP, refused before the whole-circle helper (Codex round 3 on #212):
         // once the helper runs unconditionally, merging a circle onto itself would double every
         // entity's df and then delete the circle's entire entity index — the per-concept loop was
@@ -17222,6 +17252,7 @@ export class MonetCore {
     if (name === BREADTH_CIRCLE) {
       throw new Error(`'${BREADTH_CIRCLE}' cannot be archived: it is not a circle, it is the reserved global-breadth marker for member delivery.`);
     }
+    assertNotUnassignedCircle(name, "archived");
     const existing = this.db
       .prepare(`SELECT to_name, status FROM circle_aliases WHERE from_name = ?`)
       .get(name) as { to_name: string; status: string } | undefined;
