@@ -3115,9 +3115,17 @@ export function registerMonetCoreTools(
         }
         if (action === "remove") {
           if (!member) return err("remove requires `member`");
+          const before = core.isUnassigned() ? null : scope();
           const removed = core.removeCircleMember(member);
           if (removed === null) return err(`not a member of any circle: ${member}`);
-          return mutOk({ action: "removed", member: removed.member, circle: removed.circle }, "memory_circle_manage", capturedBlock);
+          const after = core.isUnassigned() ? null : scope();
+          return mutOk({
+            action: "removed",
+            member: removed.member,
+            circle: removed.circle,
+            // This session's own circle moved with the removal (null: it now belongs to no project).
+            ...(after !== before ? { sessionCircle: after } : {}),
+          }, "memory_circle_manage", capturedBlock);
         }
         if (action === "rename") {
           if (!circle) return err("rename requires `circle`");
@@ -3161,7 +3169,9 @@ export function registerMonetCoreTools(
           return mutOk(response, "memory_circle_manage", capturedBlock);
         }
         // list — read-only (enumerate circles)
-        const members: Record<string, string[]> = {};
+        // A null-prototype object: circle names are user data, and `constructor` or `__proto__` must
+        // read as plain keys, not inherited properties.
+        const members: Record<string, string[]> = Object.create(null);
         for (const m of core.listCircleMembers()) (members[m.circle] ??= []).push(m.member);
         const response: CircleListResponse = {
           circles: core.listCircles(undefined, { includeArchived: true }),

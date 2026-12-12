@@ -99,6 +99,9 @@ export interface CircleLocation {
   folder: string;
   /** Likely circles for an unassigned location, from cheap signals only. Empty when none. */
   candidates?: string[];
+  /** True when an operator override (MONET_CIRCLE) chose the circle, not membership; removing a
+   *  member then leaves the session's circle alone. */
+  forced?: boolean;
 }
 
 export type CircleMemberKind = "remote" | "folder";

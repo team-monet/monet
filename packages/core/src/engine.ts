@@ -35,7 +35,7 @@ import type { MomentConformance, MomentCounts } from "./moment-ledger";
 import type { MomentRun } from "./moment-spool";
 import { hasCoveringSkeletonSurface, inspectSkeletonMirrors } from "./skeleton-mirror";
 import { MONET_SCHEMA_VERSION } from "./schema-version";
-import { assertNotUnassignedCircle, ensureCircleMemberSchema, UNASSIGNED_CIRCLE, type CircleLocation, type CircleMember } from "./circle-members";
+import { assertNotUnassignedCircle, ensureCircleMemberSchema, nearestFolderMember, UNASSIGNED_CIRCLE, type CircleLocation, type CircleMember, type FolderMemberRow } from "./circle-members";
 import {
   EmbeddingProvider,
   HashingEmbeddingProvider,
@@ -152,7 +152,7 @@ import type {
   StageOrigin,
   StageRow,
 } from "./gates";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { RATIFICATION_ENTRANCES, classifyRatificationPair } from "./lifecycle-edges";
 import { NON_LATIN_LETTER_TOLERANCE, nonLatinLetterShare } from "./script-gate";
 import { inspectLifecycleEdgeIntegrity } from "./diagnostics";
@@ -8416,10 +8416,47 @@ export class MonetCore {
           this.db.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(member);
           this.db.prepare(`INSERT OR IGNORE INTO circle_member_removals (kind, member) VALUES (?, ?)`).run(kind, member);
         })();
+        this.followMembership();
         return { kind, member, circle: row.circle };
       }
     }
     return null;
+  }
+
+  /**
+   * A session is assigned only while a member assigns it. After a removal, resolve this session's
+   * location against the members again, as the next start would: the circle a remaining member
+   * gives it, else unassigned — so a circle-less write cannot land in (or re-create) a project
+   * the location no longer belongs to. The backward-compatibility step is not re-run: a location it
+   * kept was recorded as a member then, and one whose member was removed skips it at start too. An
+   * operator override (`forced`) is not membership, so it is left alone.
+   */
+  private followMembership(): void {
+    const location = this.circleLocation;
+    if (location === null || location.forced === true || this.unassigned) return;
+    const circle = this.memberCircleOf(location);
+    if (circle === null) {
+      this.unassigned = true;
+      this.defaultCircle = UNASSIGNED_CIRCLE;
+    } else if (circle !== this.resolveCircle(this.defaultCircle)) {
+      this.defaultCircle = circle;
+    }
+  }
+
+  /** The circle the member tables give `location` now: its remote, else its folder (exact, then explicit parent). */
+  private memberCircleOf(location: CircleLocation): string | null {
+    if (location.remote !== null) {
+      const row = this.db.prepare(`SELECT circle FROM remote_circle_map WHERE remote_url = ?`).get(location.remote) as { circle: string } | undefined;
+      if (row !== undefined) return row.circle;
+    }
+    const rows = this.db.prepare(`SELECT folder_path, circle, explicit FROM folder_circle_map`).all() as FolderMemberRow[];
+    let home = homedir();
+    try {
+      home = realpathSync(home);
+    } catch {
+      // keep the unresolved home
+    }
+    return nearestFolderMember(rows, location.folder, home, location.folder)?.circle ?? null;
   }
 
   /** A rename or merge carries the source circle's members along with its memory. */

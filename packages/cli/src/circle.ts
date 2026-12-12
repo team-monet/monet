@@ -140,7 +140,7 @@ export function resolveSessionCircle(projectDir: string): SessionCircle {
 
   // 1. Explicit override wins outright.
   const override = process.env.MONET_CIRCLE;
-  if (override && override.trim()) return { circle: override.trim(), location };
+  if (override && override.trim()) return { circle: override.trim(), location: { ...location, forced: true } };
 
   // ONE DIRECTORY ANSWERS BOTH QUESTIONS HERE — which sqlite file to consult, and whose git identity
   // to resolve — because every caller today derives a circle for the project it is running in. See

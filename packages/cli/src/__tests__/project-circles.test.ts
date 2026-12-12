@@ -332,7 +332,9 @@ describe("resolveSessionCircle", () => {
     mkdirSync(dir);
     process.env.MONET_CIRCLE = UNASSIGNED_CIRCLE;
     try {
-      const { circle } = resolveSessionCircle(dir);
+      const { circle, location } = resolveSessionCircle(dir);
+      // An override is marked as such, so a member removal later leaves the session's circle alone.
+      expect(location.forced).toBe(true);
       expect(() => new MonetCore(join(storage, "monet.db"), { defaultCircle: circle })).toThrow(/reserved placeholder/);
     } finally {
       delete process.env.MONET_CIRCLE;
