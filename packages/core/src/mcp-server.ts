@@ -1038,6 +1038,107 @@ export function registerMonetCoreTools(
   ): CallToolResult =>
     wrapSuccess(ok(content), { toolName, capturedBlock });
 
+  /**
+   * What agent_context returns for `circle` (default: the session's), fitted to the result budget.
+   * Shared with the responses that change this session's circle, so the agent is oriented in the
+   * circle it now writes to on that same turn.
+   */
+  function agentContextContent(circle: string | undefined): Record<string, unknown> {
+    const resolvedCircle = scope(circle);
+    const state = core.prewarm(circle ?? core.getDefaultCircle());
+    const location = core.getCircleLocation();
+    const unassigned = circle === undefined && core.isUnassigned() && location !== null;
+
+    const {
+      stageIndex: stageIndexFull,
+      stageIndexTotal,
+      skeleton,
+      mirrorStale,
+      instruction,
+    } = state;
+
+    const openWorkstreams = core.getActiveWorkstreams(resolvedCircle).length;
+    const openInboxItems = core.getWorkstreamInbox(resolvedCircle)?.payload.items
+      .filter((item) => item.state === "open").length ?? 0;
+    const baseContentWithoutMirrorOrSkeleton = {
+      circle: unassigned ? null : resolvedCircle,
+      ...(unassigned ? {
+        unassigned: {
+          ...(location.candidates !== undefined && location.candidates.length > 0 ? { candidates: location.candidates } : {}),
+          instruction: UNASSIGNED_INSTRUCTION,
+        },
+      } : {}),
+      ...(state.resolvedFrom !== undefined ? { resolvedFrom: state.resolvedFrom } : {}),
+      ...(openWorkstreams > 0 || openInboxItems > 0
+        ? { open: { workstreams: openWorkstreams, inboxItems: openInboxItems } }
+        : {}),
+    };
+    const sizeBudget = RESULT_MAX_CHARS - RESULT_TRUNCATE_NOTE.length;
+    const stageIndexItems = stageIndexFull?.slice(0, STAGE_INDEX_CAP);
+    const stageIndexTrueTotal = stageIndexFull === undefined ? 0 : stageIndexTotal ?? stageIndexFull.length;
+    type AgentContextFit = { mirrorCount: number; stageCount: number; skeletonCount: number };
+    const buildContent = ({ mirrorCount, stageCount, skeletonCount }: AgentContextFit): Record<string, unknown> => {
+      const fittedMirror = mirrorStale?.slice(0, mirrorCount);
+      const mirrorOmitted = mirrorStale === undefined ? 0 : mirrorStale.length - mirrorCount;
+      const fittedStages = stageIndexItems?.slice(0, stageCount);
+      const stageOmitted = stageIndexFull === undefined ? 0 : stageIndexTrueTotal - stageCount;
+      // VERBATIM, by design — this surface fits the array by COUNT and never reshapes a member
+      // field-by-field, so every field toSkeletonEntry sets reaches the wire, `homeCircle` (#127)
+      // included. Kept deliberately: the response's own top-level `circle` is the ASKING circle,
+      // so without the member's own home a globally delivered member reads as homed here.
+      const fittedSkeleton = skeleton?.slice(0, skeletonCount);
+      const skeletonOmitted = skeleton === undefined ? 0 : skeleton.length - skeletonCount;
+      return {
+        ...baseContentWithoutMirrorOrSkeleton,
+        ...(fittedMirror !== undefined ? {
+          mirrorStale: fittedMirror,
+          instruction: instruction ?? MIRROR_STALE_INSTRUCTION,
+          ...(mirrorOmitted > 0 ? { mirrorStaleTruncated: true, mirrorStaleOmitted: mirrorOmitted } : {}),
+        } : {}),
+        ...(fittedStages !== undefined ? {
+          stageIndex: fittedStages,
+          ...(stageOmitted > 0 ? { stageIndexTruncated: true, stageIndexOmitted: stageOmitted } : {}),
+        } : {}),
+        ...(fittedSkeleton !== undefined ? {
+          skeleton: fittedSkeleton,
+          ...(skeletonOmitted > 0 ? { skeletonTruncated: true, skeletonOmitted } : {}),
+        } : {}),
+      };
+    };
+
+    // One builder owns the complete final envelope. Preserve uncovered governing members first,
+    // then stale-path detail, then the stage cue; every candidate includes all three arrays'
+    // zero-item metadata, so no later signal can invalidate an earlier fit.
+    const fit: AgentContextFit = { mirrorCount: 0, stageCount: 0, skeletonCount: 0 };
+    const grow = (key: keyof AgentContextFit, total: number): void => {
+      for (let count = 1; count <= total; count++) {
+        const candidate = { ...fit, [key]: count };
+        if (JSON.stringify(buildContent(candidate), null, 2).length > sizeBudget) break;
+        fit[key] = count;
+      }
+    };
+    grow("skeletonCount", skeleton?.length ?? 0);
+    grow("mirrorCount", mirrorStale?.length ?? 0);
+    grow("stageCount", stageIndexItems?.length ?? 0);
+    return buildContent(fit);
+  }
+
+  /**
+   * A response whose call changed this session's circle (join, create, or a remove that moved or
+   * unassigned it). Orientation from earlier — agent_context or the one-shot prewarm block — was
+   * for the old circle, and a stale prewarm snapshot must not ride along; so the one-shot is spent
+   * and the new circle's orientation ships as its own content item, after the pure result.
+   */
+  const circleChangedOk = (content: object, toolName: string): CallToolResult => {
+    prewarmed = true;
+    const result = wrapSuccess(ok(content), { toolName, capturedBlock: null });
+    return {
+      ...result,
+      content: [...result.content, { type: "text" as const, text: JSON.stringify({ orientation: agentContextContent(undefined) }, null, 2) }],
+    };
+  };
+
+
   server.tool(
     "memory_store",
     'Store durable knowledge. Similar evidence normally attaches to an existing concept; novel, incoherent, species-mismatched, or stage-mismatched evidence creates a concept. Evidence that matches several concepts equally is REFUSED rather than guessed: the error names the candidates, and you re-send with `attachTo` or `resolution="forceNew"`. The acknowledgement returns `circle`, `action`, and `conceptId`; anomalous forks also return `resolutionMode` and `score`, flagged pairs add `nearMatchId`/`nearMatchScore`, and correction/rule outcomes add `contradiction`, `ruleSuccession`, or `extractionCandidate` only when present, and a store into an archived circle adds `guidance` naming what recall will not reach. Use `attachTo` only when identity is known, or `resolution="forceNew"` for known-distinct items. Use kind="correction" to challenge prior memory. Use kind="rule" with `rule`; stored rules are advisory because blocking severity is declaration-only in memory_declare. Synthesis happens later on explicit read.',
@@ -3181,13 +3282,15 @@ export function registerMonetCoreTools(
       try {
         if (action === "create" || action === "join") {
           if (!circle) return err(`${action} requires \`circle\``);
+          const before = core.isUnassigned() ? null : scope();
           const r = core.joinCircle(circle, { create: action === "create" });
-          return mutOk({
+          const response = {
             action: action === "create" ? "created" : "joined",
             circle: r.circle,
             member: r.member.member,
             ...(r.previous !== null && r.previous !== r.circle ? { movedFrom: r.previous } : {}),
-          }, "memory_circle_manage", capturedBlock);
+          };
+          return scope() !== before ? circleChangedOk(response, "memory_circle_manage") : mutOk(response, "memory_circle_manage", capturedBlock);
         }
         if (action === "members") {
           if (circle === undefined && core.isUnassigned()) return err("this session belongs to no project; name `circle`");
@@ -3200,13 +3303,11 @@ export function registerMonetCoreTools(
           const removed = core.removeCircleMember(member);
           if (removed === null) return err(`not a member of any circle: ${member}`);
           const after = core.isUnassigned() ? null : scope();
-          return mutOk({
-            action: "removed",
-            member: removed.member,
-            circle: removed.circle,
-            // This session's own circle moved with the removal (null: it now belongs to no project).
-            ...(after !== before ? { sessionCircle: after } : {}),
-          }, "memory_circle_manage", capturedBlock);
+          const response = { action: "removed", member: removed.member, circle: removed.circle };
+          // This session's own circle moved with the removal (null: it now belongs to no project).
+          return after !== before
+            ? circleChangedOk({ ...response, sessionCircle: after }, "memory_circle_manage")
+            : mutOk(response, "memory_circle_manage", capturedBlock);
         }
         if (action === "rename") {
           if (!circle) return err("rename requires `circle`");
@@ -3269,87 +3370,7 @@ export function registerMonetCoreTools(
     "agent_context",
     "Session-start orientation. Call first. Returns resolved `circle`; `resolvedFrom` marks an alias. `stageIndex` names moments whose rules require stage_lookup. Skeleton delivery has three states: no mirror fields means loaded standing files are current; `mirrorStale` + `instruction` requires user-confirmed reconciliation; `skeleton` contains members not covered by a standing file. A member's `homeCircle` names the circle it is homed in and appears only when that is not the circle you asked from; its absence means the member is homed here. `open` counts workstreams and inbox items still open — mention them to the user; resume only when asked.",
     { circle: z.string().max(CIRCLE_NAME_MAX_CHARS).optional() },
-    async ({ circle }) => {
-      const resolvedCircle = scope(circle);
-      const state = core.prewarm(circle ?? core.getDefaultCircle());
-      const location = core.getCircleLocation();
-      const unassigned = circle === undefined && core.isUnassigned() && location !== null;
-
-      const {
-        stageIndex: stageIndexFull,
-        stageIndexTotal,
-        skeleton,
-        mirrorStale,
-        instruction,
-      } = state;
-
-      const openWorkstreams = core.getActiveWorkstreams(resolvedCircle).length;
-      const openInboxItems = core.getWorkstreamInbox(resolvedCircle)?.payload.items
-        .filter((item) => item.state === "open").length ?? 0;
-      const baseContentWithoutMirrorOrSkeleton = {
-        circle: unassigned ? null : resolvedCircle,
-        ...(unassigned ? {
-          unassigned: {
-            ...(location.candidates !== undefined && location.candidates.length > 0 ? { candidates: location.candidates } : {}),
-            instruction: UNASSIGNED_INSTRUCTION,
-          },
-        } : {}),
-        ...(state.resolvedFrom !== undefined ? { resolvedFrom: state.resolvedFrom } : {}),
-        ...(openWorkstreams > 0 || openInboxItems > 0
-          ? { open: { workstreams: openWorkstreams, inboxItems: openInboxItems } }
-          : {}),
-      };
-      const sizeBudget = RESULT_MAX_CHARS - RESULT_TRUNCATE_NOTE.length;
-      const stageIndexItems = stageIndexFull?.slice(0, STAGE_INDEX_CAP);
-      const stageIndexTrueTotal = stageIndexFull === undefined ? 0 : stageIndexTotal ?? stageIndexFull.length;
-      type AgentContextFit = { mirrorCount: number; stageCount: number; skeletonCount: number };
-      const buildContent = ({ mirrorCount, stageCount, skeletonCount }: AgentContextFit): Record<string, unknown> => {
-        const fittedMirror = mirrorStale?.slice(0, mirrorCount);
-        const mirrorOmitted = mirrorStale === undefined ? 0 : mirrorStale.length - mirrorCount;
-        const fittedStages = stageIndexItems?.slice(0, stageCount);
-        const stageOmitted = stageIndexFull === undefined ? 0 : stageIndexTrueTotal - stageCount;
-        // VERBATIM, by design — this surface fits the array by COUNT and never reshapes a member
-        // field-by-field, so every field toSkeletonEntry sets reaches the wire, `homeCircle` (#127)
-        // included. Kept deliberately: the response's own top-level `circle` is the ASKING circle,
-        // so without the member's own home a globally delivered member reads as homed here.
-        const fittedSkeleton = skeleton?.slice(0, skeletonCount);
-        const skeletonOmitted = skeleton === undefined ? 0 : skeleton.length - skeletonCount;
-        return {
-          ...baseContentWithoutMirrorOrSkeleton,
-          ...(fittedMirror !== undefined ? {
-            mirrorStale: fittedMirror,
-            instruction: instruction ?? MIRROR_STALE_INSTRUCTION,
-            ...(mirrorOmitted > 0 ? { mirrorStaleTruncated: true, mirrorStaleOmitted: mirrorOmitted } : {}),
-          } : {}),
-          ...(fittedStages !== undefined ? {
-            stageIndex: fittedStages,
-            ...(stageOmitted > 0 ? { stageIndexTruncated: true, stageIndexOmitted: stageOmitted } : {}),
-          } : {}),
-          ...(fittedSkeleton !== undefined ? {
-            skeleton: fittedSkeleton,
-            ...(skeletonOmitted > 0 ? { skeletonTruncated: true, skeletonOmitted } : {}),
-          } : {}),
-        };
-      };
-
-      // One builder owns the complete final envelope. Preserve uncovered governing members first,
-      // then stale-path detail, then the stage cue; every candidate includes all three arrays'
-      // zero-item metadata, so no later signal can invalidate an earlier fit.
-      const fit: AgentContextFit = { mirrorCount: 0, stageCount: 0, skeletonCount: 0 };
-      const grow = (key: keyof AgentContextFit, total: number): void => {
-        for (let count = 1; count <= total; count++) {
-          const candidate = { ...fit, [key]: count };
-          if (JSON.stringify(buildContent(candidate), null, 2).length > sizeBudget) break;
-          fit[key] = count;
-        }
-      };
-      grow("skeletonCount", skeleton?.length ?? 0);
-      grow("mirrorCount", mirrorStale?.length ?? 0);
-      grow("stageCount", stageIndexItems?.length ?? 0);
-      const content = buildContent(fit);
-
-      return wrapSuccess(ok(content), { toolName: "agent_context" });
-    },
+    async ({ circle }) => wrapSuccess(ok(agentContextContent(circle)), { toolName: "agent_context" }),
   );
 
   return server;
