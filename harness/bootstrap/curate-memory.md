@@ -37,7 +37,7 @@ Work in batches of 3–5 pairs, pausing for confirmation between batches.
 
 ## Phase 3 — Propose circle reorganizations
 
-Evidence first (Phase 0), then propose — each with its reasoning shown:
+Evidence first (Phase 0), then propose — each with its reasoning shown. The target is circles that map one-to-one onto the projects the user means; a project spanning several repos or folders is one circle with several members. A folder-hash name (`name-1a2b3c4d`), a path-like name, or one project under several names is an accident or a duplicate: offer each merge on its own, with its evidence (members, provenance paths, counts).
 
 - **Re-home:** a concept whose provenance is exclusively another project's paths → `memory_reassign_circle` with `ids` (batch) and `resolution: "forceNew"`.
 - **Rename:** a derived hash-name circle that's plainly one project → `memory_circle_manage` `rename`. The old name becomes a stable alias; sessions that derive it keep resolving (they'll see `resolvedFrom` in their prewarm).

@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { createMonetCoreMcpServer, FreshStoreEmbedderUnavailableError } from "@team-monet/core";
 import { ensureMonetDir, getDbPath, getMomentSpoolPath } from "./db/index.js";
-import { deriveCircle, deriveCallerId, deriveProjectId } from "./circle.js";
+import { resolveSessionCircle, deriveCallerId, deriveProjectId } from "./circle.js";
 import { openServedCore } from "./bootstrap.js";
 import { reportStartupFailure } from "./startup-report.js";
 
@@ -28,7 +28,7 @@ async function main() {
   // action fix exactly (moved below projectDir's own computation, same reasoning) — see that
   // file's comment for the full CANTOPEN explanation.
   ensureMonetDir(projectDir);
-  const circle = deriveCircle(projectDir);
+  const { circle, location } = resolveSessionCircle(projectDir);
   // @team-monet/core's createMonetCoreMcpServer derives its source-authorization context ONLY
   // from these two env vars (no options-object seam exists for it) — without both set, every
   // source_* tool fails closed. Assign UNCONDITIONALLY (not setIfBlank/??=): deriveCallerId/
@@ -65,12 +65,13 @@ async function main() {
   const core = await openServedCore(getDbPath(projectDir), {
     scopeContext: projectDir,
     defaultCircle: circle,
+    circleLocation: location,
     momentSpoolPath: getMomentSpoolPath(),
   });
   await createMonetCoreMcpServer(core, { serverVersion: version });
   transportConnected = true;
   console.error(`Monet MCP server running on stdio · ${getDbPath(projectDir)}`);
-  console.error(`Circle: ${circle}`);
+  console.error(`Circle: ${circle ?? "unassigned"}`);
 }
 
 main().catch((error: unknown) => {

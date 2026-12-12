@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import { createMonetCoreMcpServer, FreshStoreEmbedderUnavailableError } from "@team-monet/core";
 import { ensureMonetDir, getDbPath, getMomentSpoolPath, getMonetDir } from "./db/index.js";
-import { deriveCircle, deriveCallerId, deriveProjectId } from "./circle.js";
+import { resolveSessionCircle, deriveCallerId, deriveProjectId } from "./circle.js";
 import { generateAgentConfig, toYaml } from "./config-cli.js";
 import { openServedCore, openStatusCore } from "./bootstrap.js";
 import { reportStartupFailure } from "./startup-report.js";
@@ -89,7 +89,7 @@ program
       // not), the target's parent directory never got created and better-sqlite3's own open call
       // failed CANTOPEN — it does not create missing parent directories, only the file.
       ensureMonetDir(projectDir);
-      const circle = deriveCircle(projectDir);
+      const { circle, location } = resolveSessionCircle(projectDir);
       // See src/index.ts / src/circle.ts: @team-monet/core only picks up source-authorization
       // context from these two env vars (no options-object seam), so every entry point that
       // constructs the server must set them before createMonetCoreMcpServer runs. Assign
@@ -129,11 +129,12 @@ program
       const core = await openServedCore(getDbPath(projectDir), {
         scopeContext: projectDir,
         defaultCircle: circle,
+        circleLocation: location,
         momentSpoolPath: getMomentSpoolPath(),
       });
       console.error(`Monet started`);
       console.error(`Storage: ${getDbPath(projectDir)}`);
-      console.error(`Circle:  ${circle}`);
+      console.error(`Circle:  ${circle ?? "unassigned"}`);
       await createMonetCoreMcpServer(core, { serverVersion: version });
       transportConnected = true;
     } catch (error) {
