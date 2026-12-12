@@ -228,7 +228,7 @@ describe("memory_circle_manage project actions", () => {
       const list = await call("memory_circle_manage", { action: "list" });
       expect(list.body.members).toEqual({ notes: ["/work/notes"] });
       const removed = await call("memory_circle_manage", { action: "remove", member: "/work/notes" });
-      expect(removed.body).toEqual({ action: "removed", member: "/work/notes", circle: "notes" });
+      expect(removed.body).toEqual({ action: "removed", member: "/work/notes", circle: "notes", sessionCircle: null });
       expect((await call("memory_circle_manage", { action: "remove", member: "/work/notes" })).isError).toBe(true);
     } finally {
       await cleanup();
@@ -262,6 +262,127 @@ describe("memory_circle_manage project actions", () => {
     expect(c.renameCircle("fresh", "fresher").action).toBe("renamed");
     expect(c.listCircleMembers("fresher").map((m) => m.member)).toEqual(["github.com/acme/api"]);
     c.close();
+  });
+});
+
+describe("a session is assigned only while a member assigns it", () => {
+  it("removing the session's own member unassigns it at once: agent_context says so and the next write is refused", async () => {
+    const path = dbPath();
+    const seed = core(path, "acme");
+    await seed.store("acme exists");
+    seed.close();
+    const c = core(path, null, repoLocation);
+    const { call, cleanup } = await pair(c);
+    try {
+      expect((await call("memory_circle_manage", { action: "join", circle: "acme" })).isError).toBe(false);
+      expect((await call("memory_store", { content: "written while a member" })).isError).toBe(false);
+      const removed = await call("memory_circle_manage", { action: "remove", member: "github.com/acme/api" });
+      expect(removed.body).toEqual({ action: "removed", member: "github.com/acme/api", circle: "acme", sessionCircle: null });
+      expect((await call("agent_context")).body.circle).toBeNull();
+      const write = await call("memory_store", { content: "written after the remove" });
+      expect(write.isError).toBe(true);
+      expect(write.body.refused).toBe("unassigned");
+      expect(conceptCount(c, "acme")).toBe(2);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a project created and then emptied is not re-created by the next write", async () => {
+    const c = core(dbPath(), null, repoLocation);
+    const { call, cleanup } = await pair(c);
+    try {
+      expect((await call("memory_circle_manage", { action: "create", circle: "fresh" })).isError).toBe(false);
+      await call("memory_circle_manage", { action: "remove", member: "github.com/acme/api" });
+      expect(c.circleExists("fresh")).toBe(false);
+      const plain = await call("memory_store", { content: "a fact" });
+      expect(plain.body.refused).toBe("unassigned");
+      const named = await call("memory_store", { content: "a fact", circle: "fresh" });
+      expect(named.body.refused).toBe("unknown-circle");
+      expect(c.circleExists("fresh")).toBe(false);
+      expect(conceptCount(c, "fresh")).toBe(0);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("removing another location's member leaves the session alone; losing its own remote falls to an explicit parent folder", async () => {
+    const path = dbPath();
+    const seed = core(path, "acme");
+    await seed.store("acme exists");
+    await seed.store("work exists", { circle: "work" });
+    seed.close();
+    const parent = core(path, null, { remote: null, folder: "/work" });
+    parent.joinCircle("work", { create: false });
+    parent.close();
+    const other = core(path, null, { remote: null, folder: "/elsewhere" });
+    other.joinCircle("acme", { create: false });
+    other.close();
+    const c = core(path, null, repoLocation);
+    const { call, cleanup } = await pair(c);
+    try {
+      await call("memory_circle_manage", { action: "join", circle: "acme" });
+      const unrelated = await call("memory_circle_manage", { action: "remove", member: "/elsewhere" });
+      expect(unrelated.body.sessionCircle).toBeUndefined();
+      expect(c.getDefaultCircle()).toBe("acme");
+      const own = await call("memory_circle_manage", { action: "remove", member: "github.com/acme/api" });
+      expect(own.body.sessionCircle).toBe("work");
+      expect((await call("agent_context")).body.circle).toBe("work");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("an operator override (forced) is not membership: a remove leaves the session's circle alone", async () => {
+    const path = dbPath();
+    const c = core(path, "acme", { ...repoLocation, forced: true });
+    await c.store("acme exists");
+    c.joinCircle("acme", { create: false });
+    c.removeCircleMember("github.com/acme/api");
+    expect(c.isUnassigned()).toBe(false);
+    expect(c.getDefaultCircle()).toBe("acme");
+    c.close();
+  });
+
+  it("rename and merge of the session's own circle: the session follows the alias", async () => {
+    const path = dbPath();
+    const seed = core(path, "acme");
+    await seed.store("acme exists");
+    await seed.store("beta exists", { circle: "beta" });
+    seed.close();
+    const c = core(path, null, repoLocation);
+    const { call, cleanup } = await pair(c);
+    try {
+      await call("memory_circle_manage", { action: "join", circle: "acme" });
+      await call("memory_circle_manage", { action: "rename", circle: "acme", to: "acme-platform" });
+      expect((await call("agent_context")).body.circle).toBe("acme-platform");
+      await call("memory_circle_manage", { action: "merge", circle: "acme-platform", to: "beta" });
+      expect((await call("agent_context")).body.circle).toBe("beta");
+      expect((await call("memory_store", { content: "after the merge" })).isError).toBe(false);
+      expect(c.listCircleMembers("beta").map((m) => m.member)).toEqual(["github.com/acme/api"]);
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+describe("circle names that are Object.prototype property names", () => {
+  it("list works with projects named `constructor` and `__proto__`", async () => {
+    const path = dbPath();
+    for (const [name, folder] of [["constructor", "/work/a"], ["__proto__", "/work/b"]]) {
+      const c = core(path, null, { remote: null, folder });
+      c.joinCircle(name, { create: true });
+      c.close();
+    }
+    const { call, cleanup } = await pair(core(path, null, { remote: null, folder: "/work/c" }));
+    try {
+      const list = await call("memory_circle_manage", { action: "list" });
+      expect(list.isError).toBe(false);
+      expect(list.body.members.constructor).toEqual(["/work/a"]);
+      expect(Object.getOwnPropertyDescriptor(list.body.members, "__proto__")?.value).toEqual(["/work/b"]);
+    } finally {
+      await cleanup();
+    }
   });
 });
 
