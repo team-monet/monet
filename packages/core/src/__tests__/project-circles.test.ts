@@ -32,9 +32,9 @@ function core(path: string, defaultCircle: string | null, circleLocation?: Circl
   return new MonetCore(path, { tauAttach: 1.1, tauAmbiguous: 1.1, defaultCircle, ...(circleLocation ? { circleLocation } : {}) });
 }
 
-async function pair(c: MonetCore): Promise<{ call: (name: string, args?: Record<string, unknown>) => Promise<{ isError: boolean; body: any }>; cleanup: () => Promise<void> }> {
+async function pair(c: MonetCore, opts: { autoPrewarm?: boolean } = {}): Promise<{ call: (name: string, args?: Record<string, unknown>) => Promise<{ isError: boolean; body: any; extra: string[] }>; cleanup: () => Promise<void> }> {
   const server = new McpServer({ name: "t", version: "0" }, { capabilities: { tools: {} } });
-  registerMonetCoreTools(server, c, { autoPrewarm: false });
+  registerMonetCoreTools(server, c, { autoPrewarm: opts.autoPrewarm ?? false });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await server.connect(st);
   const client = new Client({ name: "c", version: "0" });
@@ -47,7 +47,7 @@ async function pair(c: MonetCore): Promise<{ call: (name: string, args?: Record<
     } catch {
       body = res.content[0].text;
     }
-    return { isError: res.isError === true, body: body as any };
+    return { isError: res.isError === true, body: body as any, extra: res.content.slice(1).map((item) => item.text) };
   };
   return { call, cleanup: async () => { await client.close(); c.close(); } };
 }
@@ -360,6 +360,86 @@ describe("a session is assigned only while a member assigns it", () => {
       expect((await call("agent_context")).body.circle).toBe("beta");
       expect((await call("memory_store", { content: "after the merge" })).isError).toBe(false);
       expect(c.listCircleMembers("beta").map((m) => m.member)).toEqual(["github.com/acme/api"]);
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+describe("a circle change orients the session in the circle it now writes to", () => {
+  /** A store whose `acme` and `work` circles each hold a circle-local rule at their own stage. */
+  async function seedStages(path: string): Promise<void> {
+    const a = core(path, "acme");
+    await a.declare({ species: "rule", stage: "acme deploy", content: "Ask before deploying acme.", severity: "advisory", scope: "domain" });
+    a.close();
+    const w = core(path, "work");
+    await w.declare({ species: "rule", stage: "work release", content: "Tag every work release.", severity: "advisory", scope: "domain" });
+    w.close();
+  }
+  const orientation = (extra: string[]): any => {
+    const item = extra.find((text) => text.startsWith("{") && text.includes('"orientation"'));
+    return item === undefined ? undefined : JSON.parse(item).orientation;
+  };
+
+  for (const autoPrewarm of [true, false]) {
+    it(`unassigned → agent_context → join carries the destination's stage index (autoPrewarm ${autoPrewarm})`, async () => {
+      const path = dbPath();
+      await seedStages(path);
+      const { call, cleanup } = await pair(core(path, null, repoLocation), { autoPrewarm });
+      try {
+        const ctx = await call("agent_context");
+        expect(ctx.body.circle).toBeNull();
+        expect(ctx.body.stageIndex ?? []).not.toContain("acme deploy");
+        const joined = await call("memory_circle_manage", { action: "join", circle: "acme" });
+        expect(joined.body.circle).toBe("acme");
+        const o = orientation(joined.extra);
+        expect(o.circle).toBe("acme");
+        expect(o.stageIndex).toContain("acme deploy");
+        expect(o.unassigned).toBeUndefined();
+        // Joining the circle the session is already in changes nothing, so carries nothing.
+        expect(orientation((await call("memory_circle_manage", { action: "join", circle: "acme" })).extra)).toBeUndefined();
+      } finally {
+        await cleanup();
+      }
+    });
+  }
+
+  it("create carries the new project's orientation", async () => {
+    const path = dbPath();
+    await seedStages(path);
+    const { call, cleanup } = await pair(core(path, null, repoLocation), { autoPrewarm: true });
+    try {
+      const created = await call("memory_circle_manage", { action: "create", circle: "fresh" });
+      expect(created.isError).toBe(false);
+      const o = orientation(created.extra);
+      expect(o.circle).toBe("fresh");
+      expect(o.unassigned).toBeUndefined();
+      // No stale prewarm block for the old unassigned scope rides along.
+      expect(created.extra.some((text) => text.includes("auto-prewarm"))).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a remove that falls to an explicit parent carries the parent's orientation; one that changes nothing carries none", async () => {
+    const path = dbPath();
+    await seedStages(path);
+    const parent = core(path, null, { remote: null, folder: "/work" });
+    parent.joinCircle("work", { create: false });
+    parent.close();
+    const other = core(path, null, { remote: null, folder: "/elsewhere" });
+    other.joinCircle("acme", { create: false });
+    other.close();
+    const { call, cleanup } = await pair(core(path, null, repoLocation), { autoPrewarm: true });
+    try {
+      await call("memory_circle_manage", { action: "join", circle: "acme" });
+      expect(orientation((await call("memory_circle_manage", { action: "remove", member: "/elsewhere" })).extra)).toBeUndefined();
+      const fell = await call("memory_circle_manage", { action: "remove", member: "github.com/acme/api" });
+      expect(fell.body.sessionCircle).toBe("work");
+      const o = orientation(fell.extra);
+      expect(o.circle).toBe("work");
+      expect(o.stageIndex).toContain("work release");
+      expect(o.stageIndex ?? []).not.toContain("acme deploy");
     } finally {
       await cleanup();
     }
