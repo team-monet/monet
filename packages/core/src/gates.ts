@@ -1773,6 +1773,19 @@ const DISPUTED_MEMBER_PARENT_WHERE = `p.family = 'derivation' AND p.dst_concept_
                         ORDER BY r.created_at DESC, r.id DESC LIMIT 1) IN ('approve','re-ratify')`;
 
 /**
+ * Liveness without locality or model tag: an active rule concept that nothing has superseded. The
+ * part of `RULE_LIVENESS_WHERE` that `listLiveRules` shares, held once so the cross-circle listing
+ * cannot drift from what delivery calls live. Takes no params.
+ */
+const RULE_LIVE_WHERE = `
+          c.status = 'active'
+          AND c.kind = 'rule'
+          AND NOT EXISTS (
+            SELECT 1 FROM lifecycle_edges e
+             WHERE e.family = 'supersession' AND e.src_concept_id = b.concept_id
+          )`;
+
+/**
  * THE shared liveness predicate every rule-delivery query in this module must agree on: active
  * concept, kind='rule', not superseded, in the caller's circle (or breadth), respecting the
  * model-tag filter. A raw SQL fragment (not a function) because two DIFFERENT queries need to embed
@@ -1795,16 +1808,58 @@ const DISPUTED_MEMBER_PARENT_WHERE = `p.family = 'derivation' AND p.dst_concept_
  */
 const RULE_LIVENESS_WHERE = `
           (b.circle = ? OR b.circle = '${BREADTH_CIRCLE}')
-          AND c.status = 'active'
-          AND c.kind = 'rule'
+          AND ${RULE_LIVE_WHERE}
           -- MODEL-TAG RETIREMENT. A domain rule always fires; an agent rule is a compensation for
           -- one model and fires only for that model. A NULL runtime tag disables the filter
           -- entirely rather than hiding every agent rule — see StageLookupOptions.runtimeModelTag.
-          AND (b.scope != 'agent' OR ? IS NULL OR b.model_tag = ?)
-          AND NOT EXISTS (
-            SELECT 1 FROM lifecycle_edges e
-             WHERE e.family = 'supersession' AND e.src_concept_id = b.concept_id
-          )`;
+          AND (b.scope != 'agent' OR ? IS NULL OR b.model_tag = ?)`;
+
+/** One live rule as the cross-circle listing reports it: a pointer, never the rule's text. */
+export interface LiveRuleEntry {
+  id: string;
+  title: string;
+  /** The circle the rule's concept lives in. */
+  circle: string;
+  /** Where it delivers: `*` for every circle, else the binding's circle (normally the home). */
+  binding: string | null;
+  stageId: string;
+  stage: string;
+  severity: RuleSeverity;
+  origin: RuleBindingOrigin;
+}
+
+/**
+ * Every live rule in the store, whatever circle it is homed or bound in — the one view in which a
+ * rule homed in one project and a rule of the same stage homed in another, or bound to `*`, sit
+ * side by side. Delivery never needs this (it asks per circle); deciding a rule's reach does.
+ * Ordered by stage name, then global before local, then home circle, so rules of one stage in
+ * different scopes are adjacent. `circle` keeps the rules homed there plus the global ones (what
+ * that circle owns and what it receives); `stageId` keeps one stage. No model-tag filter: an
+ * agent-scoped rule for another model is still a rule whose reach can be decided.
+ */
+export function listLiveRules(db: StoragePort, opts: { circle?: string; stageId?: string } = {}): LiveRuleEntry[] {
+  const where = [RULE_LIVE_WHERE];
+  const params: string[] = [];
+  if (opts.circle !== undefined) {
+    where.push(`(c.circle = ? OR b.circle = '${BREADTH_CIRCLE}')`);
+    params.push(opts.circle);
+  }
+  if (opts.stageId !== undefined) {
+    where.push(`b.stage_id = ?`);
+    params.push(opts.stageId);
+  }
+  return db
+    .prepare(
+      `SELECT b.concept_id AS id, c.title AS title, c.circle AS circle, b.circle AS binding,
+              s.id AS stageId, s.name AS stage, b.severity AS severity, b.origin AS origin
+         FROM rule_bindings b
+         JOIN concepts c ON c.id = b.concept_id
+         JOIN stages s ON s.id = b.stage_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY s.name ASC, (b.circle = '${BREADTH_CIRCLE}') DESC, c.circle ASC, b.created_at ASC, b.concept_id ASC`,
+    )
+    .all(...params) as LiveRuleEntry[];
+}
 
 /**
  * THE shared rules-for-stages selection — every way a rule is fully DELIVERED passes through here.

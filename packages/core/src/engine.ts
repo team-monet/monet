@@ -128,6 +128,7 @@ import {
   hasNoReason,
   isCircleLocalLiveBlockingRule,
   LEGACY_STAR_CIRCLE,
+  listLiveRules,
   listStages,
   liveBlockingRulesForStage,
   liveStageIndex,
@@ -144,6 +145,7 @@ import {
 import type {
   GateDeps,
   GateCoverage,
+  LiveRuleEntry,
   RuleBindingOrigin,
   RuleBindingRow,
   RuleScope,
@@ -8059,6 +8061,85 @@ export class MonetCore {
       return { outcome: this.restoreConcept(id) !== null ? "restored" : "not-in-circle" };
     })();
     return outcome;
+  }
+
+  /**
+   * Every live rule across all circles, for deciding a rule's reach (see gates.ts `listLiveRules`).
+   * `circle` resolves through aliases and keeps rules homed there plus global ones; `stage` is a
+   * name or id, and one that names no stage is an error rather than an empty list.
+   */
+  listLiveRules(opts: { circle?: string; stage?: string } = {}): LiveRuleEntry[] {
+    let stageId: string | undefined;
+    if (opts.stage !== undefined) {
+      const stage = findStage(this.db, opts.stage);
+      if (stage === null) throw new Error(`no stage named ${JSON.stringify(opts.stage)}`);
+      stageId = stage.id;
+    }
+    return listLiveRules(this.db, {
+      ...(opts.circle !== undefined ? { circle: this.resolveCircle(opts.circle) } : {}),
+      ...(stageId !== undefined ? { stageId } : {}),
+    });
+  }
+
+  /**
+   * Change where one existing rule delivers, addressed by id from any session: `*` (every circle)
+   * or the rule's own home circle. Only the binding's circle moves; stage, severity, scope, model
+   * tag and reason are the incumbent's.
+   *
+   * A DECLARATION, AND RECORDED AS ONE. Global reach is declaration-only (bindRule's guard, and
+   * graftRows refuses a correction-origin `*` binding that no supersession lineage explains), so the
+   * binding's origin becomes `declaration`, exactly as re-declaring the rule in its home circle
+   * already makes it. The rule's correction history stays where it always was — its observations
+   * and provenance — and a rule whose reach was declared then leaves through withdrawal, like any
+   * other declared rule. Narrowing is the same act in the other direction and is reported by the
+   * caller through `previousCircle`.
+   *
+   * Only a live rule (active, not superseded) can change reach: a withdrawn rule is restored first,
+   * and a superseded one is history — its successor carries the rule now.
+   */
+  setRuleReach(id: string, circle: string, declaredBy?: string): {
+    conceptId: string; home: string; binding: RuleBindingRow; previousCircle: string | null; previousOrigin: RuleBindingOrigin; changed: boolean;
+  } {
+    return this.db.immediateTransaction(() => {
+      const row = this.getRow(id);
+      if (!row || row.kind !== "rule") throw new Error(`no rule with id ${JSON.stringify(id)}`);
+      if (row.status !== "active") {
+        throw new Error(
+          row.status === "retired"
+            ? `rule ${id} is withdrawn; restore it (memory_restore) before changing its reach`
+            : `rule ${id} is ${row.status}, and only a live rule's reach can change`,
+        );
+      }
+      const superseded = this.db
+        .prepare(`SELECT 1 FROM lifecycle_edges WHERE family = 'supersession' AND src_concept_id = ? LIMIT 1`)
+        .get(id);
+      if (superseded !== undefined) throw new Error(`rule ${id} is superseded; change its successor's reach instead`);
+      const binding = getRuleBinding(this.db, id);
+      if (binding === null) throw new Error(`rule ${id} has no binding to change`);
+      const target = circle === BREADTH_CIRCLE ? BREADTH_CIRCLE : this.resolveCircle(circle);
+      if (target !== BREADTH_CIRCLE && target !== row.circle) {
+        throw new Error(
+          `a rule delivers either everywhere ('${BREADTH_CIRCLE}') or in its home circle ('${row.circle}'); got ${JSON.stringify(circle)}`,
+        );
+      }
+      if (binding.circle === target) {
+        return { conceptId: id, home: row.circle, binding, previousCircle: binding.circle, previousOrigin: binding.origin, changed: false };
+      }
+      const bound = bindRule(
+        this.gateDeps(),
+        {
+          conceptId: id,
+          stageId: binding.stage_id,
+          scope: binding.scope,
+          modelTag: binding.model_tag,
+          origin: "declaration",
+          declaredBy: declaredBy ?? this.agentId,
+          circle: target,
+        },
+        "replace",
+      );
+      return { conceptId: id, home: row.circle, binding: bound.row, previousCircle: binding.circle, previousOrigin: binding.origin, changed: true };
+    })();
   }
 
   /**
